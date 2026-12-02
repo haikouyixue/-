@@ -468,12 +468,23 @@ function createStudent(name, extra = {}) {
 function statusBadgeHtml(s) {
   return s === 'present' ? '<span class="badge green">上课</span>' : s === 'leave' ? '<span class="badge orange">请假</span>' : '<span class="badge gray">未点名</span>';
 }
-// 取某节课实际参加的学生：额外课用 lesson.studentIds，其余用班级学生名单
+// 班级花名册记录：course.roster[sid] = { joinDate, leaveDate, leaveReason }
+// course.students 仍是当前在册 sid 数组（退出即移除）；roster 保留加入/退出历史。
+// 判断某学生在某节课当天是否在册：joinDate 为空视为开班即在册；leaveDate 为空视为未退出。
+function studentActiveOn(course, sid, dateStr) {
+  const rec = course?.roster?.[sid];
+  if (rec?.joinDate && dateStr && rec.joinDate > dateStr) return false; // 加入前的旧节不计入
+  if (rec?.leaveDate && dateStr && rec.leaveDate <= dateStr) return false; // 已退出（退出当天及以后不计入）
+  return true;
+}
+// 取某节课实际参加的学生：额外课用 lesson.studentIds，其余用班级学生名单（按加入/退出日期过滤当天在册）
 function lessonStudentIds(lesson) {
   if (lesson.kind === 'extra' && Array.isArray(lesson.studentIds)) return lesson.studentIds;
-  return data.courses.find(c => c.id === lesson.courseId)?.students || [];
+  const course = data.courses.find(c => c.id === lesson.courseId);
+  const all = course?.students || [];
+  return all.filter(sid => studentActiveOn(course, sid, lesson.date));
 }
-// 台账用花名册：当前班学生 ∪ 该节已有考勤记录的学生（退出/退班学生的历史考勤仍保留显示）
+// 台账用花名册：当天在册学生 ∪ 该节已有考勤记录的学生（退出/退班学生的历史考勤仍保留显示）
 function rosterForLesson(lesson) {
   const base = lessonStudentIds(lesson);
   const extra = Object.keys(lesson.attendance || {}).filter(sid => !base.includes(sid));
@@ -862,14 +873,6 @@ const PERIOD_SLOTS = [
   { no: '第4节', start: '16:40', end: '18:40' },
   { no: '第5节', start: '19:30', end: '21:30' },
 ];
-// 按课程取一个稳定的色块（同课程同色）
-const BLOCK_COLORS = ['#2563eb', '#16a34a', '#9333ea', '#ea580c', '#0891b2', '#db2777', '#65a30d', '#4f46e5'];
-function blockColor(courseId) {
-  let h = 0;
-  const s = String(courseId || 'x');
-  for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) >>> 0;
-  return BLOCK_COLORS[h % BLOCK_COLORS.length];
-}
 // 周视图：不同班级的班级名用不同颜色字区分（淡底深字，不刺眼）
 const NAME_COLORS = ['#2563eb', '#16a34a', '#9333ea', '#ea580c', '#0891b2', '#db2777', '#65a30d', '#4f46e5'];
 function courseNameColor(courseId) {
@@ -878,13 +881,31 @@ function courseNameColor(courseId) {
   for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) >>> 0;
   return NAME_COLORS[h % NAME_COLORS.length];
 }
-// 我的课表：按班级取一个柔和浅色底（同班级同色），深字保证可读
-const BLOCK_TINTS = ['#e3e9f8', '#e6f4ea', '#f3e8ff', '#fdeee2', '#e0f2f7', '#fce7ef', '#eef4d9', '#e6e7fb'];
-function blockTint(courseId) {
+// 我的课表：按班级自动分配一组协调的浅底 + 对应深色字，同班级同色，不同班底色/字色都不同
+const BLOCK_THEMES = [
+  { bg: '#e6f4ea', name: '#166b3a', sub: '#2f7d52' }, // 浅绿底 深绿字
+  { bg: '#e6e7fb', name: '#3b3f9e', sub: '#565bb5' }, // 浅靛底 深靛字
+  { bg: '#f3e8ff', name: '#7a28b5', sub: '#8f4fc4' }, // 浅紫底 深紫字
+  { bg: '#fdeee2', name: '#b45309', sub: '#c27731' }, // 浅橙底 深橙字
+  { bg: '#e0f2f7', name: '#0f6b8a', sub: '#2b82a0' }, // 浅青底 深青字
+  { bg: '#fce7ef', name: '#b0305f', sub: '#c2557e' }, // 浅粉底 深红字
+  { bg: '#eef4d9', name: '#557a1a', sub: '#6f9436' }, // 浅黄绿底 深绿字
+  { bg: '#fef3c7', name: '#92610a', sub: '#a87827' }, // 浅黄底 深金字
+];
+// blockColor 返回班级名纯色（稳定、有界、# 开头，供测试与旧调用）
+const BLOCK_COLORS = ['#2563eb', '#16a34a', '#9333ea', '#ea580c', '#0891b2', '#db2777', '#65a30d', '#4f46e5'];
+function blockColor(courseId) {
   let h = 0;
   const s = String(courseId || 'x');
   for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) >>> 0;
-  return BLOCK_TINTS[h % BLOCK_TINTS.length];
+  return BLOCK_COLORS[h % BLOCK_COLORS.length];
+}
+// blockTheme 返回该班整组浅底+深字配色，供我的课表课块分色
+function blockTheme(courseId) {
+  let h = 0;
+  const s = String(courseId || 'x');
+  for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) >>> 0;
+  return BLOCK_THEMES[h % BLOCK_THEMES.length];
 }
 // 课次开始时间落在哪个固定节次（按开始时刻归属；跨节次取开始节）
 function periodIndexOf(timeStr) {
@@ -947,11 +968,12 @@ function periodBlock(l, showSync) {
   const mine = isMineLesson(l);
   let bg, nameColor, subColor;
   if (showSync && mine) {
-    // 我的课表：同班级同色，浅色底 + 深字，彼此可区分
+    // 我的课表：同班级同色，浅底 + 对应深色字，不同班底色/字色都不同
     const cid = (l.kind === 'extra' || !l.courseId) ? ('extra_' + (l.creatorId || '')) : l.courseId;
-    bg = blockTint(cid);
-    nameColor = '#1e293b';
-    subColor = '#475569';
+    const c = blockTheme(cid);
+    bg = c.bg;
+    nameColor = c.name;
+    subColor = c.sub;
   } else {
     bg = mine ? '#1d3f9e' : '#eceef3';
     nameColor = mine ? '#ffffff' : '#5b6472';
@@ -963,7 +985,7 @@ function periodBlock(l, showSync) {
       ? `<button title="已同步，点击取消同步" onclick="event.stopPropagation();unsyncLesson('${l.id}')">已同步</button>`
       : `<button title="点同步到排课首页" onclick="event.stopPropagation();publishLesson('${l.id}')">未同步</button>`)
     : '';
-  // 块内只显「班级｜老师｜教室」，不再重复时间段
+  // 块内只显「班级｜老师｜教室」，不再重复时间段；老师/教室同一行不换行
   const teacherPart = teacherName(l.teacherId);
   const subBits = [];
   if (teacherPart) subBits.push(`<span class="pb-teacher">${teacherPart}</span>`);
@@ -1283,6 +1305,76 @@ function weekdayLabel(dateStr) {
   const d = new Date((dateStr || '') + 'T00:00:00');
   return ['周日', '周一', '周二', '周三', '周四', '周五', '周六'][d.getDay()] || '';
 }
+// 班级名册块：在册学生列加入日期，可登记/修改加入日期、可退出；已退出学生列历史保留
+function rosterHtml(c) {
+  const roster = c.roster || {};
+  // 在册学生
+  const activeRows = (c.students || []).map(sid => {
+    const s = data.students.find(x => x.id === sid);
+    const rec = roster[sid] || {};
+    const join = rec.joinDate || '';
+    const name = s?.name || sid;
+    return `<div class="roster-row">
+      <span class="roster-name"><strong>${name}</strong></span>
+      <span class="roster-meta">加入日期 <input type="date" class="roster-join" value="${join}" onchange="setJoinDate('${c.id}','${sid}',this.value)" /></span>
+      <button class="row-del danger" title="登记该生中途退出（退出前考勤保留可查）" onclick="openLeaveStudent('${c.id}','${sid}')">退出</button>
+    </div>`;
+  }).join('');
+  // 已退出学生（roster 里有 leaveDate 且不在 students）
+  const leftRows = Object.keys(roster).filter(sid => !c.students.includes(sid)).map(sid => {
+    const s = data.students.find(x => x.id === sid);
+    const rec = roster[sid] || {};
+    const name = s?.name || sid;
+    return `<div class="roster-row left">
+      <span class="roster-name"><strong>${name}</strong>（已退出）</span>
+      <span class="roster-meta">加入 ${rec.joinDate || '—'} ｜ 退出 ${rec.leaveDate || '—'}${rec.leaveReason ? ` ｜ 理由：${rec.leaveReason}` : ''}</span>
+      <button class="row-del edit" title="把该生重新加回班级（加入日期沿用）" onclick="readmitStudent('${c.id}','${sid}')">加回</button>
+    </div>`;
+  }).join('');
+  return `<div class="roster-list">${activeRows || '<div class="empty small">暂无在册学生，点上方「编辑」勾选学生。</div>'}${leftRows ? `<div class="roster-left-title">已退出（历史考勤保留）</div>${leftRows}` : ''}</div>`;
+}
+window.setJoinDate = function(courseId, sid, val) {
+  const course = data.courses.find(c => c.id === courseId);
+  if (!course) return;
+  course.roster = course.roster || {};
+  course.roster[sid] = course.roster[sid] || {};
+  course.roster[sid].joinDate = val || '';
+  saveData(data); toast('已登记加入日期'); render();
+};
+window.openLeaveStudent = function(courseId, sid) {
+  const course = data.courses.find(c => c.id === courseId);
+  const s = data.students.find(x => x.id === sid);
+  const rec = course?.roster?.[sid] || {};
+  const name = s?.name || sid;
+  openModal(`退出 · ${name}`, `
+    <div class="field"><label>退出日期</label><input id="leave-date" type="date" value="${rec.leaveDate || todayLocal()}" /></div>
+    <div class="field"><label>退出理由（选填，如：转学、时间冲突、退费）</label><input id="leave-reason" placeholder="例如：转学去别的学校" value="${rec.leaveReason || ''}" /></div>
+    <div class="stat-note" style="margin:8px 0">退出后该生将从后续点名名单移除，退出前的历史考勤仍保留可查。</div>
+    <div class="mini-actions"><button class="primary" onclick="confirmLeaveStudent('${courseId}','${sid}')">确认退出</button><button class="ghost" data-close>取消</button></div>`);
+};
+window.confirmLeaveStudent = function(courseId, sid) {
+  const course = data.courses.find(c => c.id === courseId);
+  if (!course) return;
+  const leaveDate = $('#leave-date').value;
+  const leaveReason = $('#leave-reason').value.trim();
+  if (!leaveDate) return toast('请填写退出日期');
+  course.roster = course.roster || {};
+  course.roster[sid] = course.roster[sid] || {};
+  course.roster[sid].leaveDate = leaveDate;
+  course.roster[sid].leaveReason = leaveReason;
+  // 从当前在册移除（旧考勤已挂在各节 attendance 上，不受影响）
+  course.students = (course.students || []).filter(x => x !== sid);
+  saveData(data); closeModal(); render(); toast('已登记退出，历史考勤保留');
+};
+window.readmitStudent = function(courseId, sid) {
+  const course = data.courses.find(c => c.id === courseId);
+  if (!course) return;
+  if (!course.students.includes(sid)) course.students.push(sid);
+  // 清空退出记录，保留加入日期
+  if (course.roster && course.roster[sid]) { delete course.roster[sid].leaveDate; delete course.roster[sid].leaveReason; }
+  saveData(data); render(); toast('已重新加回班级');
+};
+
 // 班级课程时间：周期班只显示每周固定时段一行；额外课逐节列出
 function classScheduleHtml(course, lessons) {
   const template = lessons.find(l => l.kind === 'template' || (!l.kind));
@@ -1455,6 +1547,10 @@ function myClasses() {
         <span class="class-chev">${chevron}</span>
       </div>
       <div class="class-body" ${expanded ? '' : 'hidden'}>
+        <div class="class-block">
+          <div class="class-block-title">本班学生名册（可登记加入日期、中途退出）</div>
+          ${rosterHtml(c)}
+        </div>
         <div class="class-block">
           <div class="class-block-title">课次安排</div>
           <div class="lesson-list">${regularRows}</div>
@@ -1780,7 +1876,7 @@ function attendance() {
   } else {
     // completed list
     html += `<div class="section-head" style="margin-top:8px"><h3>已点名课程（${done.length}）</h3></div><div class="table-wrap"><table class="att-table"><thead><tr><th style="width:48px">序号</th><th>课程</th><th>日期</th><th>星期</th><th>上课时间</th><th>学生上课情况</th><th>操作</th></tr></thead><tbody>${done.map((l, di) => {
-      const rows = lessonStudentIds(l).map(sid => {
+      const rows = rosterForLesson(l).map(sid => {
         const s = data.students.find(x => x.id === sid);
         const reason = l.attendance?.[sid] === 'leave' && l.leaveReason?.[sid] ? ` <span class="stat-note">（${l.leaveReason[sid]}）</span>` : '';
         return `<div class="ledger-row">${s?.name || sid}：${statusBadgeHtml(l.attendance?.[sid])}${reason}</div>`;
@@ -2714,6 +2810,9 @@ window.saveTeacherClass = function(courseId) {
     course.repeatMode = repeatMode; course.startDate = date; course.endDate = endDate;
     course.weekdays = repeatMode === 'weekly' ? weekdays : [];
     course.totalSessions = null; // 旧按次次数不再使用
+    // 名册：勾选上的学生确保 roster 有记录（保留已有加入/退出历史）；未勾选的历史记录保留在 roster
+    course.roster = course.roster || {};
+    studentIds.forEach(sid => { course.roster[sid] = course.roster[sid] || {}; });
     if (!Array.isArray(course.excludeDates)) course.excludeDates = []; // 保留排课时勾选的跳过日期
     // 找到该班的模板首节（已排课的 template）。未排课草稿则直接改字段。
     const template = data.lessons.find(l => l.courseId === courseId && l.kind === 'template' && l.scheduled)
@@ -2749,7 +2848,8 @@ window.saveTeacherClass = function(courseId) {
   // 同名班级拦截：同一老师下不允许再建同名班级，避免重复建档导致周视图同格叠多个同名块
   const dupCourse = data.courses.find(c => c.teacherId === teacherId && (c.name || '').trim() === name);
   if (dupCourse) return toast(`已存在同名班级「${name}」，请直接在该班级上编辑/排课，不要重复新建`);
-  data.courses.push({ id: cid, name, teacherId, students: studentIds, room, repeatMode, startDate: date, endDate, weekdays: repeatMode === 'weekly' ? weekdays : [], totalSessions: null });
+  data.courses.push({ id: cid, name, teacherId, students: studentIds, room, repeatMode, startDate: date, endDate, weekdays: repeatMode === 'weekly' ? weekdays : [], totalSessions: null, roster: {} });
+  studentIds.forEach(sid => data.courses.find(c => c.id === cid).roster[sid] = {});
   // 新建班级只建班级信息，课程默认未排课（scheduled=false）；需在我的班级点「排课」才落定
   data.lessons.push({ id: 'l' + Date.now(), courseId: cid, teacherId, title: name, date, time, room, status: 'scheduled', repeat, attendance: {}, published: false, scheduled: false, kind: 'template' });
   currentTeacherId = teacherId;
