@@ -333,6 +333,10 @@ let pageYearCursor = new Date().getFullYear();
 let attendanceTab = 'pending';
 // 我的班级页签：unscheduled=未排课班级 | scheduled=已排课班级 | finished=已上完班级
 let classesTab = 'scheduled';
+// 上课通知页签：today=今天上课 | upcoming=未上课 | past=已上课
+let noticeTab = 'today';
+// 班级表单是否处于「编辑已排课班级」模式（仅编辑时，现场新建学生才登记首次上课日期）
+let tcFormEditing = false;
 // 我的课表汇总区选中的班级（空=全部班级）
 let summaryCourseId = '';
 let detailTarget = null;
@@ -713,7 +717,7 @@ function pageNav() {
 }
 function pageTitle() {
   if (pageView === 'week') return weekLabel(pageWeekOffset);
-  if (pageView === 'month') return `${pageMonthCursor}（${pageMonthCursor.slice(0, 4)}年${Number(pageMonthCursor.slice(5))}月）`;
+  if (pageView === 'month') { const [y, m] = pageMonthCursor.split('-').map(Number); return `${y}年${m}月`; }
   return `${pageYearCursor} 年`;
 }
 // 当前视图覆盖的日期集合：周=7天，月=当月，年=全年
@@ -955,17 +959,25 @@ function notifications() {
     const badge = r.state === '今天上课' ? '<span class="badge green">今天上课</span>' : r.state === '未上课' ? '<span class="badge blue">未上课</span>' : '<span class="badge gray">已上课</span>';
     return `<div class="timeline-item"><div class="section-head"><strong>${r.lesson.title}</strong>${badge}</div><div class="lesson-meta">${r.lesson.date} ${weekdayLabel(r.lesson.date)} ${r.lesson.time}｜${r.lesson.room || '未填教室'}<br>学生：${r.studentNames}</div></div>`;
   };
+  // 分页切换：今天上课 / 未上课 / 已上课，点哪个看哪个（参照签到点名分页）
+  const noticeTabs = `
+    <div class="view-tabs" style="margin:10px 0 4px">
+      <button class="small-btn ${noticeTab === 'today' ? 'active' : ''}" onclick="setNoticeTab('today')">今天上课（${todayList.length}）</button>
+      <button class="small-btn ${noticeTab === 'upcoming' ? 'active' : ''}" onclick="setNoticeTab('upcoming')">未上课（${upcomingList.length}）</button>
+      <button class="small-btn ${noticeTab === 'past' ? 'active' : ''}" onclick="setNoticeTab('past')">已上课（${pastList.length}）</button>
+    </div>`;
+  const activeList = noticeTab === 'upcoming' ? upcomingList : noticeTab === 'past' ? pastList : todayList;
+  const activeTitle = noticeTab === 'upcoming' ? `未上课（${upcomingList.length}）` : noticeTab === 'past' ? `已上课（${pastList.length}）` : `今天上课（${todayList.length}）`;
+  const activeEmpty = noticeTab === 'upcoming' ? '暂无待上课程' : noticeTab === 'past' ? '暂无已上课程' : '今天暂无课程';
   content.innerHTML = `<div class="card">
     <div class="section-head"><span class="badge purple">按每位老师的课表时间自动生成，无需手动新建</span><div class="mini-actions">${pageViewTabs()}${pageNav()}</div></div>
     <div class="section-head" style="margin-top:8px"><h3>${pageTitle()}</h3></div>
-    <div class="section-head" style="margin-top:8px"><h3>今天上课（${todayList.length}）</h3></div>
-    <div class="timeline">${todayList.map(renderItem).join('') || '<div class="empty">今天暂无课程</div>'}</div>
-    <div class="section-head" style="margin-top:20px"><h3>未上课（${upcomingList.length}）</h3><span class="stat-note" style="color:#e0564a">只显示当前视图范围内的未上课</span></div>
-    <div class="timeline">${upcomingList.map(renderItem).join('') || '<div class="empty">暂无待上课程</div>'}</div>
-    <div class="section-head" style="margin-top:20px"><h3>已上课（${pastList.length}）</h3></div>
-    <div class="timeline">${pastList.map(renderItem).join('') || '<div class="empty">暂无已上课程</div>'}</div>
+    ${noticeTabs}
+    <div class="section-head" style="margin-top:8px"><h3>${activeTitle}</h3>${noticeTab === 'upcoming' ? '<span class="stat-note" style="color:#e0564a">只显示当前视图范围内的未上课</span>' : ''}</div>
+    <div class="timeline">${activeList.map(renderItem).join('') || `<div class="empty">${activeEmpty}</div>`}</div>
   </div>`;
 }
+window.setNoticeTab = function (t) { noticeTab = t; render(); };
 
 // 日期转周几（本地时区解析，避免 UTC 偏移导致星期错位）
 function weekdayLabel(dateStr) {
@@ -1059,7 +1071,7 @@ function myClasses() {
 
     // 班级级行内按钮：编辑 → 加课 → 排课/取消排课 → 同步到首页/撤回（顺序固定，尺寸与删除一致）
     const editBtn = `<button class="row-del edit" title="编辑班级信息" onclick="event.stopPropagation();openClassForm('${c.id}')">编辑</button>`;
-    const extraBtn = `<button class="row-del success" title="为本班加一节额外课" onclick="event.stopPropagation();openExtraLesson('${c.id}')">加课</button>`;
+    const extraBtn = `<button class="row-del success" title="为本班加一节额外课" onclick="event.stopPropagation();openExtraLesson(null, '${c.id}')">加课</button>`;
     const scheduleBtn = scheduledLesson
       ? `<button class="row-del danger" title="已排课，点击取消排课" onclick="event.stopPropagation();cancelSchedule('${scheduledLesson.id}')">取消排课</button>`
       : `<button class="row-del success" title="点击排课，同步到我的课表和签到点名" onclick="event.stopPropagation();openScheduleLesson('${c.id}')">排课</button>`;
@@ -1114,7 +1126,7 @@ function myClasses() {
     const extraRows = extras.map(l => {
       // 加时课行：编辑(改这节/整组)、加课(本班再加一节)、取消排课(整组退出课表与点名)、删除(整组删)
       const exEdit = `<button class="row-del edit" title="编辑这节加课" onclick="event.stopPropagation();editExtraLesson('${l.id}')">编辑</button>`;
-      const exAdd = `<button class="row-del success" title="为本班再加一节额外课" onclick="event.stopPropagation();openExtraLesson('${c.id}')">加课</button>`;
+      const exAdd = `<button class="row-del success" title="为本班再加一节额外课" onclick="event.stopPropagation();openExtraLesson(null, '${c.id}')">加课</button>`;
       const exCancel = `<button class="row-del danger" title="取消排课：整组加课退出课表与签到点名（保留记录）" onclick="event.stopPropagation();cancelExtraGroup('${l.id}')">取消排课</button>`;
       // 项6：补课说明 + 关联的被取消原课日期
       const src = l.sourceLessonId ? data.lessons.find(x => x.id === l.sourceLessonId) : null;
@@ -2289,6 +2301,7 @@ window.runImport = function() {
 // 老师端：新建班级（录入班级、学生、上课时间）
 window.openClassForm = function(courseId) {
   const editing = courseId ? data.courses.find(c => c.id === courseId) : null;
+  tcFormEditing = !!editing;
   const editingLesson = editing ? data.lessons.find(l => l.courseId === editing.id) : null;
   const defStart = editingLesson ? editingLesson.time.split('-')[0] : '19:00';
   const defEnd = editingLesson ? editingLesson.time.split('-')[1] : '20:30';
@@ -2341,8 +2354,8 @@ window.addStudentRow = function(prefix, cls) {
   if (!box) return;
   const row = document.createElement('div');
   row.className = `field ${cls || `${p}-new-student`}`;
-  // 新建班级（tc）的学生额外登记「本班级首次上课日期」，用于区分半路加入的学生；加课插班（ex）不加
-  const dateField = p === 'tc'
+  // 仅在「编辑已排课班级」时，现场新建学生才登记首次上课日期（区分半路加入）；新建班级、加课插班均不显示
+  const dateField = (p === 'tc' && tcFormEditing)
     ? `<label>本班级首次上课日期（半路加入的学生填其第一次来上课的日期）</label><input class="tc-new-student-date" type="date" />`
     : '';
   row.innerHTML = `<label>新学生姓名</label><input class="${p}-new-student-name" placeholder="例如：王小明" />${dateField}`;
@@ -2653,7 +2666,7 @@ window.openExtraLesson = function(editLesson, presetCourseId) {
     <div class="field"><label>课程标题</label><input id="ex-name" value="${l?.title || ''}" placeholder="${placeholderTitle}" /></div>
     <div class="field"><label>补课说明（可选，例如：补 12/10 因停课取消的那节）</label><input id="ex-reason" value="${l?.extraReason || ''}" placeholder="说明这节是补哪次取消的课 / 为何额外加课" /></div>
     <div class="field"><label>关联被取消的原课（可选，便于追溯）</label>
-      <select id="ex-source">${sourceLessonOptions(l?.sourceLessonId, courseId)}</select>
+      <select id="ex-source">${sourceLessonOptions(l?.sourceLessonId, l?.courseId)}</select>
     </div>
     <div class="field"><label>重复方式</label><select id="ex-repeatMode" onchange="toggleExRepeatMode()">
       <option value="once" ${repeatMode === 'once' ? 'selected' : ''}>单次（只上这一次）</option>
