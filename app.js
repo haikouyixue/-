@@ -533,6 +533,22 @@ function makeRecurringLesson(course, template, date) {
     kind: 'recurring', parentLessonId: template.id
   };
 }
+// 去重兜底：同 班级(courseId)+日期+时段 已存在常规节时，跳过待推入的重复节，避免重复排课/重复保存整批叠加。
+// 只对常规铺开节去重；extra 插班、overridden 调课、completed 已完成不参与。
+function dedupPushableLessons(existing, toPush) {
+  const seen = new Set(
+    existing.filter(l => l.kind !== 'extra' && !l.overridden && l.status !== 'completed')
+      .map(l => `${l.courseId}||${l.date}||${l.time}`)
+  );
+  return toPush.filter(l => {
+    // extra 插班、overridden 调课、completed 已完成不参与去重，原样放行
+    if (l.kind === 'extra' || l.overridden || l.status === 'completed') return true;
+    const k = `${l.courseId}||${l.date}||${l.time}`;
+    if (seen.has(k)) return false;
+    seen.add(k);
+    return true;
+  });
+}
 function toast(msg) {
   const el = $('#toast');
   el.textContent = msg;
@@ -2440,7 +2456,8 @@ window.saveTeacherClass = function(courseId) {
     // 仅当班级已排课（有 scheduled 模板）才按新规则重铺后续节；未排课草稿保持待排课。
     if (template && template.scheduled) {
       const recurring = generateRecurringLessons(course, template);
-      data.lessons.push(...recurring);
+      const toPush = dedupPushableLessons(data.lessons, recurring);
+      if (toPush.length) data.lessons.push(...toPush);
     }
     currentTeacherId = teacherId;
     saveData(data); closeModal(); render(); toast('班级已更新，全组课次已按新规则重铺，可在我的课表同步到首页');
@@ -2551,7 +2568,7 @@ window.saveScheduleLesson = function(courseId) {
     draft.scheduled = true;
     draft.published = false;
     draft.kind = 'template';
-    const toPush = recurring.filter(x => picked.includes(x.date));
+    const toPush = dedupPushableLessons(data.lessons, recurring.filter(x => picked.includes(x.date)));
     if (toPush.length) data.lessons.push(...toPush);
     saveData(data); closeModal(); render();
     toast(toPush.length ? `已排课，铺开 ${toPush.length} 节后续课次，已进入我的课表与签到点名；点「同步到首页」才上首页` : '已排课，首节已进入我的课表与签到点名；点「同步到首页」才上首页');
@@ -2567,6 +2584,9 @@ window.saveScheduleLesson = function(courseId) {
   const time = `${start}-${end}`;
   const conflict = findLessonConflict(course.teacherId, date, time, courseId, null, null, null, room);
   if (conflict) return toast(conflictToastMsg(conflict, course.teacherId, null, room));
+  const dupKey = `${courseId}||${date}||${time}`;
+  const already = data.lessons.some(l => `${l.courseId}||${l.date}||${l.time}` === dupKey && l.kind !== 'extra' && !l.overridden && l.status !== 'completed');
+  if (already) return toast('该班级此日期此时段已有课次，未重复添加');
   data.lessons.push({ id: 'l' + Date.now(), courseId, teacherId: course.teacherId, title: course.name, date, time, room, status: 'scheduled', repeat: 'once', attendance: {}, published: false, scheduled: true });
   saveData(data); closeModal(); render(); toast('已排课，已进入我的课表与签到点名；点「同步到首页」才上首页');
 };

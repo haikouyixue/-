@@ -96,6 +96,19 @@ data.lessons.forEach(l => {
 check('整组同步未覆盖overridden节', data.lessons.find(l => l.id === 'l-15').time === '15:00-16:30');
 check('整组同步改了未调课节', data.lessons.find(l => l.id === 'l-8').time === '20:00-21:30');
 
+// 去重兜底：同班级+日期+时段已存在常规节时，重复铺开节应被跳过
+const exist = [{ id: 'a', courseId: 'c1', date: '2026-11-08', time: '19:00-20:30', kind: 'recurring' }];
+const incoming = [
+  { id: 'dup1', courseId: 'c1', date: '2026-11-08', time: '19:00-20:30', kind: 'recurring' }, // 重复，应跳过
+  { id: 'new1', courseId: 'c1', date: '2026-11-22', time: '19:00-20:30', kind: 'recurring' }  // 新节，保留
+];
+const kept = dedupPushableLessons(exist, incoming);
+check('去重兜底跳过已存在的同班级同日同时段节', kept.length === 1 && kept[0].id === 'new1');
+// extra 插班不参与去重，不应被误删
+const incExtra = [{ id: 'e1', courseId: 'c1', date: '2026-11-08', time: '19:00-20:30', kind: 'extra' }];
+const keptExtra = dedupPushableLessons(exist, incExtra);
+check('去重兜底保留extra插班节', keptExtra.length === 1 && keptExtra[0].id === 'e1');
+
 console.log('==== 结果: ' + pass + ' pass, ' + fail + ' fail ====');
 globalThis.__failCount = fail;
 `;
