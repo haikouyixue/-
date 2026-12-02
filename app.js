@@ -1004,12 +1004,13 @@ function periodBlock(l, showSync) {
       ? `<button title="已同步，点击取消同步" onclick="event.stopPropagation();unsyncLesson('${l.id}')">已同步</button>`
       : `<button title="点同步到排课首页" onclick="event.stopPropagation();publishLesson('${l.id}')">未同步</button>`)
     : '';
-  // 副行：已同步徽标 + 老师 + 教室，同一行；老师/教室完整显示不截断
+  // 副行：已同步/未同步徽标单独占一行；老师｜教室另起一行，二者同行完整显示不截断
   const teacherPart = teacherName(l.teacherId);
   const subBits = [];
   if (teacherPart) subBits.push(`<span class="pb-teacher">${teacherPart}</span>`);
   if (l.room) subBits.push(`<span class="pb-room">${l.room}</span>`);
-  const subLine = `<div class="pb-sub" style="color:${subColor}">${syncBtn ? `<span class="pb-sync">${syncBtn}</span>` : ''}${subBits.join('<span class="pb-sep">｜</span>')}</div>`;
+  const syncRow = showSync ? `<div class="pb-sync-row"><span class="pb-sync">${syncBtn}</span></div>` : '';
+  const subLine = `${syncRow}<div class="pb-sub" style="color:${subColor}">${subBits.join('<span class="pb-sep">｜</span>')}</div>`;
   const tinted = showSync && mine;
   return `<div class="pg-block tinted ${tinted ? 'tint' : (mine ? 'mine' : 'other')}" style="background:${bg}">
     <div class="pb-name" style="color:${nameColor}">${name}</div>

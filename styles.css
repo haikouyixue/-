@@ -178,9 +178,10 @@ button.primary.danger:hover { background: #a93226; }
   box-shadow: inset 0 0 0 1px rgba(255,255,255,.18);
 }
 .pg-block .pb-name { font-size: 13px; font-weight: 700; line-height: 1.4; white-space: normal; word-break: break-word; }
-.pg-block .pb-sub { font-size: 11px; opacity: .92; margin-top: 5px; display: flex; align-items: center; gap: 6px; flex-wrap: wrap; white-space: normal; overflow: visible; }
+.pg-block .pb-sync-row { margin-top: 5px; display: flex; align-items: center; }
+.pg-block .pb-sub { font-size: 11px; opacity: .92; margin-top: 4px; display: flex; align-items: center; gap: 6px; white-space: nowrap; overflow: visible; }
 .pg-block .pb-sep { opacity: .6; flex: 0 0 auto; }
-.pg-block .pb-room { margin-left: auto; flex: 0 0 auto; }
+.pg-block .pb-room { flex: 0 0 auto; }
 .pg-block .pb-teacher { flex: 0 1 auto; min-width: 0; overflow: visible; }
 .pg-block .pb-sync button {
   border: 1px solid rgba(255,255,255,.55); background: rgba(255,255,255,.18); color: #fff;
