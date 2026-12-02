@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="630" viewBox="0 0 1200 630">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#1d4ed8"/>
+      <stop offset="1" stop-color="#2563eb"/>
+    </linearGradient>
+  </defs>
+  <rect width="1200" height="630" fill="url(#bg)"/>
+  <circle cx="1050" cy="120" r="220" fill="#ffffff" opacity="0.06"/>
+  <circle cx="140" cy="560" r="260" fill="#ffffff" opacity="0.05"/>
+  <rect x="90" y="200" width="150" height="150" rx="32" fill="#ffffff"/>
+  <text x="165" y="300" font-size="64" text-anchor="middle" fill="#2563eb" font-family="sans-serif" font-weight="bold">易学</text>
+  <text x="290" y="260" font-size="64" fill="#ffffff" font-family="sans-serif" font-weight="bold">海口易学课时管理</text>
+  <text x="290" y="330" font-size="32" fill="#dbeafe" font-family="sans-serif">多人共享 · 排课 / 签到 / 台账 云端同步</text>
+  <text x="90" y="470" font-size="28" fill="#bfdbfe" font-family="sans-serif">haikouyixue.github.io</text>
+</svg>
