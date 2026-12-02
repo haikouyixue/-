@@ -106,17 +106,22 @@ h1 { margin: 0; font-size: 26px; font-weight: 800; letter-spacing: -.01em; }
 .section-head h2 { margin: 0; font-size: 19px; }
 .section-head .mini-actions { align-items: center; }
 table { width: 100%; border-collapse: collapse; }
-th, td { padding: 13px 12px; border-bottom: 1px solid var(--line); text-align: left; vertical-align: top; }
-th { color: #eef2fb; font-size: 12px; font-weight: 700; letter-spacing: .03em; background: #1d3f9e; position: sticky; top: 0; z-index: 1; }
+th, td { padding: 14px 14px; border-bottom: 1px solid var(--line); text-align: left; vertical-align: middle; }
+th { color: #eef2fb; font-size: 14.5px; font-weight: 700; letter-spacing: .03em; background: #1d3f9e; position: sticky; top: 0; z-index: 1; white-space: nowrap; }
 th:first-child { border-top-left-radius: 10px; }
 th:last-child { border-top-right-radius: 10px; }
 tbody tr { transition: background .12s ease; }
 tbody tr:hover { background: #eef1f8; }
-td.seq, th[style*="序号"] { text-align: center; font-variant-numeric: tabular-nums; color: var(--muted); width: 48px; }
+/* 表格正文统一放大、单行不换行；超长文本单行省略，横向滚动查看 */
+.table-wrap table td { font-size: 15px; line-height: 1.5; white-space: nowrap; }
+.table-wrap table td > .ledger-row { white-space: normal; }
+.table-wrap table td > .ledger-row + .ledger-row { margin-top: 4px; }
+td.seq, th[style*="序号"] { text-align: center; font-variant-numeric: tabular-nums; color: var(--muted); width: 54px; font-size: 15px; }
 th[style*="序号"] { color: #eef2fb; }
 .table-wrap { overflow-x: auto; border-radius: 14px; }
 .table-wrap table { min-width: 560px; }
-.remark-input { width: 100%; min-width: 220px; border: 1px solid var(--line); border-radius: 10px; padding: 7px 10px; font-size: 14px; background: #eef1f8; color: #1e293b; }
+.remark-input { width: 100%; min-width: 220px; border: 1px solid var(--line); border-radius: 10px; padding: 8px 11px; font-size: 15px; background: #eef1f8; color: #1e293b; }
+.table-wrap td .mini-actions { white-space: nowrap; }
 .remark-input:focus { outline: none; border-color: var(--primary); background: #fff; }
 .mini-actions { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
 .small-btn { border: 1px solid var(--line); background: #fff; border-radius: 10px; padding: 7px 12px; cursor: pointer; transition: background .15s ease, border-color .15s ease, color .15s ease; }
@@ -262,8 +267,9 @@ button.primary.danger:hover { background: #a93226; }
 .stu-week-table { max-height: 340px; overflow: auto; }
 .stu-week-table table th, .stu-week-table table td { white-space: nowrap; }
 .stu-week-table table td:first-child { font-weight: 600; }
-/* 签到点名表：课程/日期/星期/上课时间四列一行排开，不跨行；学生列可换行 */
+/* 签到点名表：课程/日期/星期/上课时间四列一行排开，不跨行；学生/考勤逐人清单列允许每行一人 */
 .att-table th:nth-child(-n+4), .att-table td:nth-child(-n+4) { white-space: nowrap; }
+.att-table td .ledger-row { white-space: normal; }
 .empty { padding: 34px; text-align: center; color: var(--muted); background: #eef1f8; border-radius: 16px; }
 .empty.small { padding: 16px; font-size: 12px; }
 .ledger-row { padding: 3px 0; font-size: 14px; }
@@ -394,7 +400,7 @@ button.primary.danger:hover { background: #a93226; }
   /* 表格横向滚动，不挤压 */
   .table-wrap { overflow-x: auto; -webkit-overflow-scrolling: touch; }
   table { min-width: 560px; }
-  th, td { padding: 10px 10px; font-size: 13px; }
+  th, td { padding: 11px 11px; font-size: 14px; white-space: nowrap; }
   /* 学生上课情况四列在窄屏可滚动 */
   .sw-card-grid { grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 8px; }
   /* 弹窗贴边、全屏高、内边距收紧 */
@@ -712,7 +718,7 @@ tbody tr:hover { background: #eef1f8; }
 /* 导入预览表与上传文件框 */
 #importPreview .ledger-table { border: 1px solid var(--line); border-radius: 12px; overflow: hidden; }
 #importPreview table { min-width: 0; }
-#importPreview th, #importPreview td { font-size: 13px; padding: 9px 10px; }
+#importPreview th, #importPreview td { font-size: 14.5px; padding: 11px 12px; white-space: nowrap; }
 #importFile { border: 1px dashed #c3ccd9; border-radius: 12px; padding: 14px; background: #eef1f8; color: var(--muted); }
 #importFile::file-selector-button {
   margin-right: 10px; border: 1px solid var(--line); background: #fff; color: var(--primary);
@@ -785,7 +791,7 @@ html { font-size: 16px; }
 @media (max-width: 768px) {
   body { line-height: 1.65; }
   .lesson-meta, .class-students, .class-rule { font-size: 13.5px; }
-  td, th { font-size: 13.5px; }
+  td, th { font-size: 14.5px; }
   .stat-value { font-size: 28px; }
   .section-head h2 { font-size: 18px; }
   /* 主操作按钮通栏更易点，次要按钮保持可点尺寸 */
