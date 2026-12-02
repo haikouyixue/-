@@ -1160,6 +1160,7 @@ function dashboard() {
   } else {
     body = renderPageYearView(rangeLessons);
   }
+  const guardOn = getDedupGuard();
   content.innerHTML = `
     <div class="grid grid-2">
       <button class="card stat-card" onclick="openDetail('teachers')">
@@ -1170,10 +1171,11 @@ function dashboard() {
       </button>
     </div>
     <div class="card">
-      <div class="section-head"><h2>${pageTitle()}</h2><div class="mini-actions">${pendingSyncBtn}${pageViewTabs()}${pageNav()}</div></div>
+      <div class="section-head"><h2>${pageTitle()}</h2><div class="mini-actions"><label class="dedup-toggle" title="开启后，同老师同班同日期同时段重复排课、同名班级重复建档、不同老师同一学生同日期同时段重复排课都会拦截提示"><input type="checkbox" id="dedupGuardToggle" ${guardOn ? 'checked' : ''}><span>排课防重复 ${guardOn ? '已开启' : '已关闭'}</span></label>${pendingSyncBtn}${pageViewTabs()}${pageNav()}</div></div>
       ${body}
     </div>
     ${studentWeekPanel(pageView === 'week' ? weekDates(pageWeekOffset) : [...inRange], null)}`;
+  $('#dedupGuardToggle')?.addEventListener('change', e => { setDedupGuard(e.target.checked); toast(e.target.checked ? '排课防重复已开启' : '排课防重复已关闭'); render(); });
   bindStudentWeekFilter('stuWeekSearchAll');
 }
 
@@ -1327,58 +1329,87 @@ function weekdayLabel(dateStr) {
 // 班级名册块：在册学生列加入日期，可登记/修改加入日期、可退出；已退出学生列历史保留
 function rosterHtml(c) {
   const roster = c.roster || {};
-  // 在册学生
-  const activeRows = (c.students || []).map(sid => {
+  // 课程默认起始日期：新加入学生的加入时间默认继承课程首节/开班日期，可在弹窗单独改
+  const defaultJoin = c.startDate || (data.lessons.find(l => l.courseId === c.id && l.scheduled)?.date) || '';
+  // 在册学生：紧凑姓名胶囊，点击弹窗编辑加入时间/退出时间/理由（不再逐行铺日期框）
+  const activeChips = (c.students || []).map(sid => {
     const s = data.students.find(x => x.id === sid);
-    const rec = roster[sid] || {};
-    const join = rec.joinDate || '';
     const name = s?.name || sid;
-    return `<div class="roster-row">
-      <span class="roster-name"><strong>${name}</strong></span>
-      <span class="roster-meta">加入日期 <input type="date" class="roster-join" value="${join}" onchange="setJoinDate('${c.id}','${sid}',this.value)" /></span>
-      <button class="row-del danger" title="登记该生中途退出（退出前考勤保留可查）" onclick="openLeaveStudent('${c.id}','${sid}')">退出</button>
-    </div>`;
+    const rec = roster[sid] || {};
+    const join = rec.joinDate || defaultJoin;
+    // 有自定义加入日期的小标记，默认继承课程的不额外标注
+    const dot = rec.joinDate ? '<span class="chip-mark" title="已自定义加入日期">●</span>' : '';
+    return `<button class="roster-chip" title="点击编辑加入/退出时间" onclick="openRosterStudent('${c.id}','${sid}')">
+      <span class="roster-chip-name">${name}</span>${dot}
+    </button>`;
   }).join('');
-  // 已退出学生（roster 里有 leaveDate 且不在 students）
-  const leftRows = Object.keys(roster).filter(sid => !c.students.includes(sid)).map(sid => {
+  // 已退出学生（roster 里有 leaveDate 且不在 students）：单独灰胶囊，可点查看/加回
+  const leftChips = Object.keys(roster).filter(sid => !c.students.includes(sid)).map(sid => {
     const s = data.students.find(x => x.id === sid);
-    const rec = roster[sid] || {};
     const name = s?.name || sid;
-    return `<div class="roster-row left">
-      <span class="roster-name"><strong>${name}</strong>（已退出）</span>
-      <span class="roster-meta">加入 ${rec.joinDate || '—'} ｜ 退出 ${rec.leaveDate || '—'}${rec.leaveReason ? ` ｜ 理由：${rec.leaveReason}` : ''}</span>
-      <button class="row-del edit" title="把该生重新加回班级（加入日期沿用）" onclick="readmitStudent('${c.id}','${sid}')">加回</button>
-    </div>`;
+    return `<button class="roster-chip left" title="已退出，点击查看/加回" onclick="openRosterStudent('${c.id}','${sid}')">
+      <span class="roster-chip-name">${name}</span><span class="roster-chip-tag">已退出</span>
+    </button>`;
   }).join('');
-  return `<div class="roster-list">${activeRows || '<div class="empty small">暂无在册学生，点上方「编辑」勾选学生。</div>'}${leftRows ? `<div class="roster-left-title">已退出（历史考勤保留）</div>${leftRows}` : ''}</div>`;
+  return `<div class="roster-chips">${activeChips || '<div class="empty small">暂无在册学生，点上方「编辑」勾选学生。</div>'}${leftChips ? `<div class="roster-left-title">已退出（历史考勤保留）</div><div class="roster-chips">${leftChips}</div>` : ''}</div>`;
 }
-window.setJoinDate = function(courseId, sid, val) {
+// 点学生姓名胶囊：弹窗集中编辑加入时间 / 退出时间 / 理由；在册与已退出共用一窗
+window.openRosterStudent = function(courseId, sid) {
   const course = data.courses.find(c => c.id === courseId);
   if (!course) return;
+  const s = data.students.find(x => x.id === sid);
+  const name = s?.name || sid;
+  const roster = (course.roster = course.roster || {});
+  const rec = roster[sid] = roster[sid] || {};
+  const defaultJoin = course.startDate || (data.lessons.find(l => l.courseId === courseId && l.scheduled)?.date) || '';
+  const active = course.students.includes(sid);
+  const joinVal = rec.joinDate || defaultJoin;
+  const leaveVal = rec.leaveDate || '';
+  const reasonVal = rec.leaveReason || '';
+  const joinHint = defaultJoin
+    ? `留空则默认继承课程开班时间（${defaultJoin}）`
+    : '留空则默认随课程首节';
+  openModal(`学生档案 · ${name}`, `
+    <div class="field"><label>加入日期（一般默认继承课程起止时间，中途加入才单独改）</label>
+      <input id="rs-join" type="date" value="${joinVal}" />
+      <div class="stat-note" style="margin-top:4px">${joinHint}；仅在该生晚于开班才填写。</div>
+    </div>
+    ${active ? `
+    <div class="field"><label>退出日期（在册留空即可）</label><input id="rs-leave" type="date" value="${leaveVal}" /></div>
+    <div class="field"><label>退出理由（选填，如：转学、时间冲突、退费）</label><input id="rs-reason" placeholder="例如：转学去别的学校" value="${reasonVal}" /></div>
+    <div class="stat-note" style="margin:8px 0">登记退出后该生从后续点名名单移除，退出前的历史考勤仍保留可查。</div>` : `
+    <div class="field"><label>退出日期</label><div class="readonly-line">${leaveVal || '—'}</div></div>
+    ${reasonVal ? `<div class="field"><label>退出理由</label><div class="readonly-line">${reasonVal}</div></div>` : ''}
+    <div class="stat-note" style="margin:8px 0">该生已退出，历史考勤保留；可点「重新加回」回到在册名单。</div>`}
+    <div class="mini-actions">
+      ${active
+        ? `<button class="danger" onclick="confirmRosterLeave('${courseId}','${sid}')">登记退出</button>`
+        : `<button class="primary" onclick="readmitStudent('${courseId}','${sid}')">重新加回</button>`}
+      <button class="primary" onclick="saveRosterJoin('${courseId}','${sid}')">保存加入时间</button>
+      <button class="ghost" data-close>关闭</button>
+    </div>`);
+};
+// 仅保存加入日期（在册/已退出都可用），不改退出状态
+window.saveRosterJoin = function(courseId, sid) {
+  const course = data.courses.find(c => c.id === courseId);
+  if (!course) return;
+  const val = $('#rs-join').value || '';
   course.roster = course.roster || {};
   course.roster[sid] = course.roster[sid] || {};
-  course.roster[sid].joinDate = val || '';
-  saveData(data); toast('已登记加入日期'); render();
+  course.roster[sid].joinDate = val;
+  saveData(data); closeModal(); render(); toast('已保存加入时间');
 };
-window.openLeaveStudent = function(courseId, sid) {
-  const course = data.courses.find(c => c.id === courseId);
-  const s = data.students.find(x => x.id === sid);
-  const rec = course?.roster?.[sid] || {};
-  const name = s?.name || sid;
-  openModal(`退出 · ${name}`, `
-    <div class="field"><label>退出日期</label><input id="leave-date" type="date" value="${rec.leaveDate || todayLocal()}" /></div>
-    <div class="field"><label>退出理由（选填，如：转学、时间冲突、退费）</label><input id="leave-reason" placeholder="例如：转学去别的学校" value="${rec.leaveReason || ''}" /></div>
-    <div class="stat-note" style="margin:8px 0">退出后该生将从后续点名名单移除，退出前的历史考勤仍保留可查。</div>
-    <div class="mini-actions"><button class="primary" onclick="confirmLeaveStudent('${courseId}','${sid}')">确认退出</button><button class="ghost" data-close>取消</button></div>`);
-};
-window.confirmLeaveStudent = function(courseId, sid) {
+// 在册学生：在弹窗内同时保存加入日期，并登记退出日期/理由，然后移出在册
+window.confirmRosterLeave = function(courseId, sid) {
   const course = data.courses.find(c => c.id === courseId);
   if (!course) return;
-  const leaveDate = $('#leave-date').value;
-  const leaveReason = $('#leave-reason').value.trim();
+  const joinVal = $('#rs-join').value || '';
+  const leaveDate = $('#rs-leave').value;
+  const leaveReason = $('#rs-reason').value.trim();
   if (!leaveDate) return toast('请填写退出日期');
   course.roster = course.roster || {};
   course.roster[sid] = course.roster[sid] || {};
+  course.roster[sid].joinDate = joinVal;
   course.roster[sid].leaveDate = leaveDate;
   course.roster[sid].leaveReason = leaveReason;
   // 从当前在册移除（旧考勤已挂在各节 attendance 上，不受影响）
@@ -1445,12 +1476,13 @@ function myClasses() {
   // 单张班级卡片：标题行（勾选方块 + 班名 + 老师科目 + 学生名单 + 展开箭头），展开后分「课次安排」「加时课」
   const renderCard = (c, idx) => {
     const lessons = lessonsOf(c);
-    // 学生名单：有首次上课日期的附「首次 YYYY-MM-DD」，老学生无该字段则只显示姓名
+    // 学生名单：橙黄姓名胶囊，点名字弹窗编辑加入/退出时间；有首次上课日期的附标注
     const stuNames = c.students.map(sid => {
       const s = data.students.find(x => x.id === sid);
       const base = s?.name || sid;
-      return s?.firstDate ? `${base}（首次 ${s.firstDate}）` : base;
-    }).join('、') || '未分配';
+      const first = s?.firstDate ? `<span class="roster-chip-first">首次 ${s.firstDate}</span>` : '';
+      return `<button class="roster-chip head" title="点击编辑加入/退出时间" onclick="event.stopPropagation();openRosterStudent('${c.id}','${sid}')"><span class="roster-chip-name">${base}</span>${first}</button>`;
+    }).join('') || '<span class="stat-note">未分配</span>';
     const scheduledLesson = lessons.find(l => l.scheduled);
     // 默认折叠：只有用户点过展开（classCollapsed[c.id] === false）才展开
     const expanded = classCollapsed[c.id] === false;
@@ -1510,6 +1542,7 @@ function myClasses() {
 
     let regularRows = '';
     if (!scheduledLesson && draft) {
+      // 未排课草稿：规则行仍在此显示（头部此时也有规则，但草稿需提示待排课状态）
       regularRows = `
         <div class="lesson-line regular">
           <span class="lesson-when">${ruleText}</span>
@@ -1518,8 +1551,9 @@ function myClasses() {
           <span class="lesson-actions">${delClassBtn}</span>
         </div>`;
     } else if (c.repeatMode === 'weekly' || c.repeatMode === 'count' || c.repeatMode === 'weekdays' || c.repeatMode === 'weekdaysSat' || c.repeatMode === 'daily') {
-      // 周期班：项9 不再逐节平铺每次课，只显示一行规则摘要（起止/星期/时间/教室）
-      regularRows = `<div class="lesson-line regular"><span class="lesson-when">${ruleText}</span><span class="lesson-room">${(ruleBase && ruleBase.room) || '未填'}</span><span class="lesson-actions">${delClassBtn}</span></div>`;
+      // 周期班：规则摘要（起止/星期/时间）已在卡片头部显示，此处不再重复列同一行；
+      // 教室信息与删除班级入口收进「课次安排」标题栏。
+      regularRows = `<div class="lesson-line regular compact"><span class="lesson-room-inline">教室：${(ruleBase && ruleBase.room) || '未填'}</span></div>`;
     } else {
       // 单次班（once）：排课落定后首节为 kind=template 且 scheduled=true，需与 standalone 一并显示，
       // 否则课次安排区会因 standalone 排除 template 而空白。
@@ -1528,10 +1562,13 @@ function myClasses() {
         <div class="lesson-line regular">
           <span class="lesson-when">${weekdayLabel(l.date)} ${l.date} ${l.time}</span>
           <span class="lesson-room">${l.room || '未填'}</span>
-          <span class="lesson-actions">${idx === 0 ? '' : ''}${delClassBtn}</span>
+          <span class="lesson-actions">${idx === 0 ? delClassBtn : ''}</span>
         </div>`).join('');
     }
     if (!regularRows) regularRows = '<div class="empty small">暂无常规课次，可点「加课」添加。</div>';
+    // 标题栏删除班级入口：周期班规则行已删、行内无删除按钮，故放标题栏；草稿/单次班行内已有删除按钮，此处留空避免重复
+    const isRecurring = c.repeatMode === 'weekly' || c.repeatMode === 'count' || c.repeatMode === 'weekdays' || c.repeatMode === 'weekdaysSat' || c.repeatMode === 'daily';
+    const classTitleDelBtn = isRecurring && scheduledLesson ? delClassBtn : '';
 
     const extraRows = extras.map(l => {
       // 加时课行：编辑(改这节/整组)、加课(本班再加一节)、取消排课(整组退出课表与点名)、删除(整组删)
@@ -1571,7 +1608,7 @@ function myClasses() {
           ${rosterHtml(c)}
         </div>
         <div class="class-block">
-          <div class="class-block-title">课次安排</div>
+          <div class="class-block-title row"><span>课次安排</span><span class="class-block-actions">${classTitleDelBtn}</span></div>
           <div class="lesson-list">${regularRows}</div>
         </div>
         ${extras.length ? `
@@ -2050,13 +2087,6 @@ function lessonData() {
     <span class="range-custom" style="display:${ledgerRange === 'custom' ? 'inline-flex' : 'none'}"><input id="rangeStart" type="date" value="${ledgerStart}" /><span>至</span><input id="rangeEnd" type="date" value="${ledgerEnd}" /></span>
   </div></div>`;
 
-  // 防重复设置开关：排课前按「老师+班级名+日期+时段」拦截重复，避免同格叠块
-  const guardOn = getDedupGuard();
-  html += `<div class="card" style="margin-top:12px"><div class="section-head" style="justify-content:space-between">
-    <span><strong>排课防重复</strong><div class="stat-note" style="margin-top:4px">开启后，同一老师同一班级同一日期同时段重复排课时会拦截提示，不再静默叠块；同名班级重复建档也能拦住。</div></span>
-    <label class="pick-row" style="gap:8px;cursor:pointer"><input type="checkbox" id="dedupGuardToggle" ${guardOn ? 'checked' : ''}><span>${guardOn ? '已开启' : '已关闭'}</span></label>
-  </div></div>`;
-
   if (!myCourses.length && !allMyStudentIds.size) {
     html += '<div class="empty">当前老师还没有分配班级或学生</div></div>';
   } else if (ledgerMode === 'course') {
@@ -2070,7 +2100,6 @@ function lessonData() {
   $('#rangePicker')?.addEventListener('change', e => { ledgerRange = e.target.value; render(); });
   $('#rangeStart')?.addEventListener('change', e => { ledgerStart = e.target.value; render(); });
   $('#rangeEnd')?.addEventListener('change', e => { ledgerEnd = e.target.value; render(); });
-  $('#dedupGuardToggle')?.addEventListener('change', e => { setDedupGuard(e.target.checked); toast(e.target.checked ? '排课防重复已开启' : '排课防重复已关闭'); render(); });
 }
 
 window.setLedgerMode = function(mode) {
@@ -2822,8 +2851,8 @@ window.saveTeacherClass = function(courseId) {
   if (courseId) {
     const course = data.courses.find(c => c.id === courseId);
     if (!course) return toast('班级不存在');
-    // 改名时也拦截同名（排除自身），避免改出第二个同名班级导致同格叠块
-    const dupName = data.courses.find(c => c.id !== courseId && c.teacherId === teacherId && (c.name || '').trim() === name);
+    // 改名时也拦截同名（排除自身），避免改出第二个同名班级导致同格叠块；随排课防重复开关
+    const dupName = getDedupGuard() && data.courses.find(c => c.id !== courseId && c.teacherId === teacherId && (c.name || '').trim() === name);
     if (dupName) return toast(`已存在同名班级「${name}」，请直接在该班级上编辑，不要重复新建或改名重名`);
     course.name = name; course.teacherId = teacherId; course.students = studentIds; course.room = room;
     course.repeatMode = repeatMode; course.startDate = date; course.endDate = endDate;
@@ -2864,8 +2893,8 @@ window.saveTeacherClass = function(courseId) {
     return;
   }
   const cid = 'c' + Date.now();
-  // 同名班级拦截：同一老师下不允许再建同名班级，避免重复建档导致周视图同格叠多个同名块
-  const dupCourse = data.courses.find(c => c.teacherId === teacherId && (c.name || '').trim() === name);
+  // 同名班级拦截：同一老师下不允许再建同名班级，避免重复建档导致周视图同格叠多个同名块；随排课防重复开关
+  const dupCourse = getDedupGuard() && data.courses.find(c => c.teacherId === teacherId && (c.name || '').trim() === name);
   if (dupCourse) return toast(`已存在同名班级「${name}」，请直接在该班级上编辑/排课，不要重复新建`);
   data.courses.push({ id: cid, name, teacherId, students: studentIds, room, repeatMode, startDate: date, endDate, weekdays: repeatMode === 'weekly' ? weekdays : [], totalSessions: null, roster: {} });
   studentIds.forEach(sid => data.courses.find(c => c.id === cid).roster[sid] = {});

@@ -124,6 +124,8 @@ th[style*="序号"] { color: #eef2fb; }
 .table-wrap td .mini-actions { white-space: nowrap; }
 .remark-input:focus { outline: none; border-color: var(--primary); background: #fff; }
 .mini-actions { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+.dedup-toggle { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; font-size: 13px; font-weight: 600; color: var(--primary); background: var(--soft); border: 1px solid #c3cfe8; border-radius: 999px; padding: 6px 14px; white-space: nowrap; }
+.dedup-toggle input { margin: 0; width: 15px; height: 15px; accent-color: var(--gold); cursor: pointer; }
 .small-btn { border: 1px solid var(--line); background: #fff; border-radius: 10px; padding: 7px 12px; cursor: pointer; transition: background .15s ease, border-color .15s ease, color .15s ease; }
 .small-btn:hover { border-color: #aab8e0; background: var(--soft); color: var(--primary); }
 .small-btn.danger { color: var(--danger); border-color: #fecdd3; }
@@ -505,7 +507,7 @@ button.primary.danger:hover { background: #a93226; }
 .class-title-row { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; }
 .class-name { font-size: 18px; font-weight: 800; }
 .class-meta { color: var(--muted); font-size: 13px; }
-.class-students { color: var(--muted); font-size: 13px; margin-top: 5px; line-height: 1.5; }
+.class-students { color: var(--muted); font-size: 13px; margin-top: 5px; line-height: 1.5; display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
 .class-rule { color: var(--primary); font-size: 13px; font-weight: 700; margin-top: 4px; line-height: 1.5; display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 18px; }
 .class-chev { flex: 0 0 auto; color: var(--muted); font-size: 18px; margin-top: 2px; }
 /* 标题行右侧：编辑 / 加课 / 排课 按钮组 */
@@ -518,18 +520,27 @@ button.primary.danger:hover { background: #a93226; }
   margin-bottom: 10px;
 }
 .lesson-list { display: flex; flex-direction: column; gap: 8px; }
-/* 班级名册：在册学生行 + 已退出历史行 */
-.roster-list { display: flex; flex-direction: column; gap: 8px; }
-.roster-row {
-  display: flex; align-items: center; gap: 12px; padding: 10px 14px;
-  border-radius: 12px; background: #f7f9fc; border-left: 3px solid var(--primary);
+/* 班级名册：紧凑姓名胶囊（点名字弹窗编辑加入/退出时间） */
+.roster-chips { display: flex; flex-wrap: wrap; gap: 8px; }
+.roster-chip {
+  display: inline-flex; align-items: center; gap: 6px; cursor: pointer;
+  padding: 7px 14px; border-radius: 999px; border: 1px solid #f3d3a6;
+  background: #fdeee2; color: #b45309; font-size: 14px; font-weight: 700;
+  transition: background .15s ease, transform .1s ease;
 }
-.roster-row.left { background: #f1f3f6; border-left-color: #adb5bd; opacity: .85; }
-.roster-name { font-size: 14px; min-width: 90px; }
-.roster-meta { color: var(--muted); font-size: 13px; display: flex; align-items: center; gap: 8px; flex: 1; flex-wrap: wrap; }
-.roster-meta input[type="date"] { padding: 4px 8px; border: 1px solid #d3dae6; border-radius: 8px; font-size: 13px; }
-.roster-left-title { font-size: 12.5px; color: var(--muted); margin-top: 6px; }
-.roster-row .row-del { margin-left: auto; flex-shrink: 0; }
+.roster-chip:hover { background: #fcd9b6; transform: translateY(-1px); }
+.roster-chip.left { background: #f1f3f6; border-color: #d6dbe2; color: #868e96; font-weight: 600; }
+.roster-chip.left:hover { background: #e9ecef; }
+.roster-chip-name { white-space: nowrap; }
+.roster-chip-tag { font-size: 11px; font-weight: 700; background: #e9ecef; color: #868e96; border-radius: 999px; padding: 1px 8px; }
+.roster-chip-first { font-size: 11px; font-weight: 600; color: #b45309; background: #fff4e5; border-radius: 999px; padding: 1px 8px; }
+.roster-chip.head { padding: 4px 12px; font-size: 13.5px; }
+.roster-chip .chip-mark { color: #d97706; font-size: 9px; }
+.roster-left-title { font-size: 12.5px; color: var(--muted); margin: 10px 0 6px; }
+.class-block-title.row { display: flex; align-items: center; justify-content: space-between; }
+.class-block-actions { display: flex; gap: 6px; }
+.lesson-line.compact { background: transparent; border-left-color: transparent; padding: 4px 6px; }
+.lesson-room-inline { color: var(--muted); font-size: 13px; }
 .lesson-line {
   display: flex; align-items: center; gap: 12px; padding: 11px 14px;
   border-radius: 12px; background: #f7f9fc; border-left: 3px solid var(--primary);
