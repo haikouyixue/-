@@ -260,14 +260,12 @@ button.primary.danger:hover { background: #a93226; }
 .time-picker { display: flex; align-items: center; gap: 10px; }
 .time-picker select { flex: 1; }
 /* 分钟滚轮时间选择 */
-.wheel-row { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.wheel-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 .wheel-label { color: var(--muted); font-size: 13px; font-weight: 600; }
-.wheel-time { display: flex; align-items: center; gap: 4px; }
-.wheel-col { display: flex; flex-direction: column; align-items: center; gap: 2px; }
-.wheel-colon { font-size: 22px; font-weight: 800; color: var(--text); padding-bottom: 18px; }
-.wheel-step { border: 1px solid var(--line); background: #fff; border-radius: 8px; width: 56px; padding: 2px 0; cursor: pointer; font-size: 10px; color: var(--muted); line-height: 1; }
-.wheel-step:hover { background: var(--soft); color: var(--primary); }
-.wheel-select { width: 56px; text-align: center; border: 1px solid #d9dee8; border-radius: 10px; padding: 8px 4px; font-size: 18px; font-weight: 700; }
+.wheel-time { display: inline-flex; align-items: center; gap: 4px; }
+.wheel-colon { font-size: 16px; font-weight: 800; color: var(--text); }
+.wheel-select { width: 62px; text-align: center; border: 1px solid #d9dee8; border-radius: 8px; padding: 5px 2px; font-size: 15px; font-weight: 700; background: #fff; }
+.wheel-select:focus { outline: none; border-color: var(--primary); box-shadow: var(--ring); }
 /* 台账时间范围筛选（并入顶部选择器同一行） */
 .range-bar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin: 4px 0 16px; }
 .range-bar label { font-size: 13px; font-weight: 700; }
@@ -665,3 +663,26 @@ tbody tr:hover { background: #f8faff; }
 .section-head[style*="margin-top:8px"],
 .section-head[style*="margin-top:14px"],
 .section-head[style*="margin-top:20px"] { margin-top: 4px; }
+
+/* 已取消（停课）灰色占位：周视图 / 月视图 / 年视图统一 */
+.pg-block.cancelled { background: #e9ecef !important; color: #868e96; border: 1px dashed #c0c8d2; }
+.pg-block.cancelled:hover { transform: none; box-shadow: none; }
+.pg-block.cancelled .pb-name { color: #868e96; }
+.pb-cancel-reason, .pb-cancel-dest { font-size: 11px; margin-top: 3px; line-height: 1.4; }
+.m-lesson.cancelled { background: #f1f3f5; border-left-color: #adb5bd; color: #868e96; }
+.m-lesson.cancelled .ml-time, .m-lesson.cancelled .ml-name { color: #868e96; }
+.year-row.cancelled { color: #9aa3ad; border-bottom-style: dotted; }
+.year-row.cancelled .yr-time, .year-row.cancelled .yr-name { color: #9aa3ad; }
+
+/* 排课日期勾选列表（项3：逐天点选跳过） */
+.sc-exclude-row { display: flex; align-items: center; gap: 10px; padding: 7px 8px; border-radius: 10px; }
+.sc-exclude-row:hover { background: #f5f8ff; }
+#sc-exclude-list { max-height: 220px; overflow-y: auto; display: flex; flex-direction: column; gap: 2px; }
+
+/* 班级展开后的逐节明细行（项5）：略缩进、时间字号略小，状态标签紧跟日期 */
+.lesson-line.regular.detail { padding-left: 18px; }
+.lesson-line.regular.detail .lesson-when { font-size: 13px; }
+.lesson-line.regular.detail .lesson-tag { margin: 0 6px; }
+
+/* 加课补课说明行（项6） */
+.extra-reason { font-size: 12.5px; color: #7c3aed; padding: 2px 18px 8px; }
