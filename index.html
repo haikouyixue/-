@@ -7,7 +7,7 @@
   <meta http-equiv="Pragma" content="no-cache" />
   <meta http-equiv="Expires" content="0" />
   <title>海口易学课时管理</title>
-  <link rel="stylesheet" href="styles.css?v=42" />
+  <link rel="stylesheet" href="styles.css?v=43" />
 </head>
 <body>
   <div class="app-shell" id="appShell" style="display:none">
@@ -53,19 +53,31 @@
           <span>老师工作台</span>
         </div>
       </div>
-      <h2>请选择你的老师身份</h2>
-      <p class="login-sub">选择后进入本人工作台；排课首页全员共享，我的班级/我的课表/签到/台账只显示你自己的内容。</p>
-      <div id="loginTeacherList" class="login-list"></div>
-      <div class="login-empty" id="loginEmpty" style="display:none">
-        <p>还没有老师。请先录入第一位老师。</p>
+      <h2 id="gateTitle">进入共享工作台</h2>
+      <p class="login-sub" id="gateSub">本台账为多人共享，请输入共享口令后进入。</p>
+      <!-- 全局共享口令门：未通过时只显示此区块 -->
+      <div id="gatePanel">
+        <div class="field">
+          <label>共享口令</label>
+          <input id="gatePasscode" type="password" placeholder="请输入共享口令" autocomplete="off" />
+        </div>
+        <button class="primary" id="gateEnter" style="width:100%">进入</button>
       </div>
-      <div class="field" style="margin-top:18px">
-        <label>新增老师（填写信息与口令，点完成）</label>
-        <div class="login-add-row">
-          <input id="loginNewName" placeholder="老师姓名，如：林老师" />
-          <input id="loginNewPasscode" placeholder="登录口令（选填，如 1234）" type="password" />
-          <input id="loginNewPasscode2" placeholder="再次输入口令" type="password" />
-          <button class="primary" id="loginAddTeacher">完成</button>
+      <!-- 以下内容需通过口令门后才显示 -->
+      <div id="loginGateBody" style="display:none">
+        <p class="login-sub">选择后进入本人工作台；排课首页全员共享，我的班级/我的课表/签到/台账只显示你自己的内容。</p>
+        <div id="loginTeacherList" class="login-list"></div>
+        <div class="login-empty" id="loginEmpty" style="display:none">
+          <p>还没有老师。请先录入第一位老师。</p>
+        </div>
+        <div class="field" style="margin-top:18px">
+          <label>新增老师（填写信息与口令，点完成）</label>
+          <div class="login-add-row">
+            <input id="loginNewName" placeholder="老师姓名，如：林老师" />
+            <input id="loginNewPasscode" placeholder="登录口令（选填，如 1234）" type="password" />
+            <input id="loginNewPasscode2" placeholder="再次输入口令" type="password" />
+            <button class="primary" id="loginAddTeacher">完成</button>
+          </div>
         </div>
       </div>
     </div>
@@ -85,6 +97,6 @@
   <div id="toast" class="toast" role="status"></div>
   <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/dist/umd/supabase.min.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js"></script>
-  <script src="app.js?v=42"></script>
+  <script src="app.js?v=43"></script>
 </body>
 </html>

@@ -1,4 +1,8 @@
 const STORAGE_KEY = 'edu-demo-v3';
+// 全局共享口令门：打开链接先输此口令才能看到老师列表。
+// 留空 '' 表示不启用口令门（直接显示老师列表）。改这里即可更换口令。
+const SHARE_PASSCODE = '123456';
+const GATE_KEY = 'edu-demo-v3-gate-passed';
 // 单一老师工作台：无机构端/管理员角色，首页即课表概览
 const VIEWS = ['dashboard', 'myClasses', 'mySchedule', 'myStudents', 'attendance', 'notifications', 'data'];
 
@@ -1553,7 +1557,34 @@ function renderTeacherSelect() {
 function saveLogin() {
   try { localStorage.setItem(LOGIN_KEY, currentTeacherId || ''); } catch (e) {}
 }
+// ===== 全局共享口令门 =====
+function gatePassed() {
+  if (!SHARE_PASSCODE) return true; // 未配置口令则不拦截
+  try { return localStorage.getItem(GATE_KEY) === '1'; } catch (e) { return false; }
+}
+function applyGate() {
+  const panel = $('#gatePanel');
+  const body = $('#loginGateBody');
+  const title = $('#gateTitle');
+  const sub = $('#gateSub');
+  if (!panel || !body) return;
+  const ok = gatePassed();
+  panel.style.display = ok ? 'none' : 'block';
+  body.style.display = ok ? 'block' : 'none';
+  if (title) title.textContent = ok ? '请选择你的老师身份' : '进入共享工作台';
+  if (sub) sub.textContent = ok ? '选择后进入本人工作台；排课首页全员共享，我的班级/我的课表/签到/台账只显示你自己的内容。' : '本台账为多人共享，请输入共享口令后进入。';
+}
+function submitGate() {
+  const val = ($('#gatePasscode')?.value || '').trim();
+  if (val !== SHARE_PASSCODE) { toast('共享口令不正确，请重试'); return; }
+  try { localStorage.setItem(GATE_KEY, '1'); } catch (e) {}
+  applyGate();
+  renderLogin();
+}
+window.submitGate = submitGate;
+
 function renderLogin() {
+  applyGate();
   const list = $('#loginTeacherList');
   const empty = $('#loginEmpty');
   if (!data.teachers.length) {
@@ -1712,6 +1743,7 @@ function loginAs(teacherId) {
   toast(`已进入 ${t.name} 的工作台`);
 }
 function enterApp() {
+  if (!gatePassed()) { enterLogin(); return; }
   $('#loginScreen').style.display = 'none';
   $('#appShell').style.display = 'grid';
   render();
@@ -2265,6 +2297,10 @@ $('#resetDemo').addEventListener('click', () => {
   if (!confirm('确定要重置本人数据吗？\n\n将清空你本人的班级、课次、考勤与上课通知，其他老师的数据会保留，且不可恢复。')) return;
   window.confirmResetDemo();
 });
+
+// 共享口令门按钮与回车
+$('#gateEnter')?.addEventListener('click', submitGate);
+$('#gatePasscode')?.addEventListener('keydown', e => { if (e.key === 'Enter') submitGate(); });
 
 // 启动：先连云端拉取最新，再尝试恢复上次选择的老师；未选则停在登录层
 (function init() {
