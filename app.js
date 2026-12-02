@@ -900,11 +900,28 @@ function blockColor(courseId) {
   for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) >>> 0;
   return BLOCK_COLORS[h % BLOCK_COLORS.length];
 }
+// 本次渲染中 courseId → 配色槽位（每个班独占一色，避免哈希撞色）
+let _themeSlot = {};
+// 在渲染课表前调用：按稳定排序给本次出现的每个班级分配独立槽位
+function buildThemeSlot(lessons) {
+  _themeSlot = {};
+  const ids = [];
+  (lessons || []).forEach(l => {
+    const cid = (l.kind === 'extra' || !l.courseId) ? ('extra_' + (l.creatorId || '')) : l.courseId;
+    if (cid && !ids.includes(cid)) ids.push(cid);
+  });
+  // 常规班按课程稳定排序，保证同一套班级每次配色稳定；extra 课排在末尾
+  const regular = ids.filter(x => !String(x).startsWith('extra_')).map(id => data.courses.find(c => c.id === id)).filter(Boolean).sort(byCourseOrder);
+  const extras = ids.filter(x => String(x).startsWith('extra_'));
+  const ordered = regular.map(c => c.id).concat(extras);
+  ordered.forEach((cid, i) => { _themeSlot[cid] = i % BLOCK_THEMES.length; });
+}
 // blockTheme 返回该班整组浅底+深字配色，供我的课表课块分色
 function blockTheme(courseId) {
+  const key = String(courseId || 'x');
+  if (Object.prototype.hasOwnProperty.call(_themeSlot, key)) return BLOCK_THEMES[_themeSlot[key] % BLOCK_THEMES.length];
   let h = 0;
-  const s = String(courseId || 'x');
-  for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) >>> 0;
+  for (let i = 0; i < key.length; i++) h = (h * 31 + key.charCodeAt(i)) >>> 0;
   return BLOCK_THEMES[h % BLOCK_THEMES.length];
 }
 // 课次开始时间落在哪个固定节次（按开始时刻归属；跨节次取开始节）
@@ -927,6 +944,8 @@ function periodIndexOf(timeStr) {
 // 块内不再重复显示时间段，只显「班级｜老师｜教室」。
 function renderPeriodGrid(dates, lessons, showSync) {
   const today = todayLocal();
+  // 我的课表：先给本次出现的每个班级分配独占配色槽位，避免不同班撞色
+  if (showSync) buildThemeSlot(lessons);
   const dayNames = ['周一', '周二', '周三', '周四', '周五', '周六', '周日'];
   // 表头：第一格为节次列，后接七天
   const head = `<div class="pg-corner">节次</div>` + dates.map((date, i) => {
