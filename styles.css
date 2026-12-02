@@ -131,8 +131,12 @@ button.primary.danger:hover { background: #a93226; }
 /* ===== 节次 × 星期 课程网格（参考教室课程表） ===== */
 .grid-wrap { overflow-x: auto; }
 .period-grid {
-  display: grid; grid-template-columns: repeat(7, 1fr);
-  min-width: 860px; border: 1px solid var(--line); border-radius: 14px; overflow: hidden; background: #fff;
+  display: grid; grid-template-columns: 84px repeat(7, 1fr);
+  min-width: 940px; border: 1px solid var(--line); border-radius: 14px; overflow: hidden; background: #fff;
+}
+.pg-corner {
+  background: #e2e8f0; text-align: center; padding: 10px 6px; font-weight: 800; font-size: 13px; color: var(--muted);
+  border-right: 1px solid var(--line);
 }
 .pg-head {
   background: #f1f5f9; text-align: center; padding: 10px 6px; border-left: 1px solid var(--line);
@@ -141,21 +145,28 @@ button.primary.danger:hover { background: #a93226; }
 .pg-head .pg-date { color: var(--muted); font-size: 12px; margin-top: 2px; }
 .pg-head.today { background: #eff6ff; }
 .pg-head.today .pg-dow { color: var(--primary); }
+.pg-row { display: contents; }
+.pg-axis {
+  background: #f8fafc; border-right: 1px solid var(--line); border-top: 1px dashed var(--line);
+  padding: 8px 6px; text-align: center; display: flex; flex-direction: column; gap: 2px; justify-content: center;
+}
+.pg-axis .po-no { font-weight: 800; font-size: 13px; color: var(--text); }
+.pg-axis .po-time { color: var(--muted); font-size: 11px; white-space: nowrap; font-variant-numeric: tabular-nums; }
 .pg-cell {
   border-left: 1px solid var(--line); border-top: 1px dashed var(--line);
-  min-height: 120px; padding: 6px; background: #fff;
+  min-height: 96px; padding: 6px; background: #fff;
   display: flex; flex-direction: column; gap: 6px;
 }
-.pg-cell.empty { color: #c3ccd9; text-align: center; font-size: 13px; display: grid; place-items: center; }
+.pg-cell.empty { background: #fcfdff; }
 .pg-block {
   border-radius: 10px; padding: 8px 10px; color: #fff;
   box-shadow: inset 0 0 0 1px rgba(255,255,255,.18);
 }
-.pg-block .pb-time { font-weight: 800; font-size: 13px; white-space: nowrap; }
-.pg-block .pb-name { font-size: 13px; font-weight: 700; margin-top: 3px; line-height: 1.4; }
-.pg-block .pb-sub { font-size: 11px; opacity: .92; margin-top: 5px; display: flex; align-items: center; gap: 8px; }
-.pg-block .pb-sub .pb-room { margin-left: auto; }
-.pg-block .pb-sub .pb-teacher { margin-left: auto; text-align: right; }
+.pg-block .pb-name { font-size: 13px; font-weight: 700; line-height: 1.4; }
+.pg-block .pb-sub { font-size: 11px; opacity: .92; margin-top: 5px; display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.pg-block .pb-sep { opacity: .6; }
+.pg-block .pb-room { margin-left: auto; }
+.pg-block .pb-teacher { text-align: right; }
 .pg-block .pb-sync button {
   border: 1px solid rgba(255,255,255,.55); background: rgba(255,255,255,.18); color: #fff;
   font-size: 11px; padding: 2px 9px; border-radius: 8px; cursor: pointer;
@@ -171,6 +182,15 @@ button.primary.danger:hover { background: #a93226; }
 .small-btn.warn { color: #b45309; border-color: #fde68a; }
 .small-btn.warn:hover { background: #fef3c7; color: #b45309; }
 .pg-block.tinted { color: var(--text); }
+/* 固定上课时段概览条 */
+.period-overview { margin-bottom: 16px; }
+.period-overview-list { display: flex; flex-wrap: wrap; gap: 10px; }
+.period-overview-item {
+  display: inline-flex; align-items: center; gap: 8px; padding: 7px 14px;
+  background: #f1f5f9; border-radius: 10px; font-size: 13px;
+}
+.period-overview-item .po-no { font-weight: 800; color: var(--primary); }
+.period-overview-item .po-time { color: var(--muted); font-variant-numeric: tabular-nums; }
 
 .week-grid { display: grid; grid-template-columns: repeat(7, 1fr); gap: 10px; }
 .day-cell { min-height: 180px; border: 1px solid var(--line); border-radius: 14px; padding: 12px; background: #f8fafc; }
@@ -209,11 +229,6 @@ button.primary.danger:hover { background: #a93226; }
 .stu-week-toolbar { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin-bottom: 12px; }
 .stu-week-toolbar input[type="search"] { max-width: 280px; }
 .stu-week-list { max-height: 320px; overflow-y: auto; border: 1px solid var(--line); border-radius: 12px; background: #fff; }
-.stu-week-row { display: flex; gap: 12px; align-items: center; padding: 10px 14px; border-bottom: 1px solid #eef2f7; font-size: 14px; }
-.stu-week-row:last-child { border-bottom: none; }
-.stu-week-row .sw-name { font-weight: 700; min-width: 90px; }
-.stu-week-row .sw-meta { color: var(--muted); flex: 1; }
-.stu-week-row .sw-badge { white-space: nowrap; }
 .empty { padding: 34px; text-align: center; color: var(--muted); background: #f8fafc; border-radius: 16px; }
 .empty.small { padding: 16px; font-size: 12px; }
 .ledger-row { padding: 3px 0; font-size: 14px; }
@@ -256,16 +271,27 @@ button.primary.danger:hover { background: #a93226; }
 .pick-list .field { margin: 4px 0 0; }
 .pick-list .field input { border: 1px solid #d9dee8; border-radius: 10px; padding: 9px 12px; }
 .pick-list .field input:focus { outline: none; border-color: var(--primary); box-shadow: var(--ring); }
+/* 班级学生多选下拉 */
+.student-multi { width: 100%; border: 1px solid #d9dee8; border-radius: 10px; padding: 6px; background: #fff; font-size: 14px; }
+.student-multi:focus { outline: none; border-color: var(--primary); box-shadow: var(--ring); }
+.student-multi option { padding: 6px 8px; border-radius: 6px; }
+.student-multi option:checked { background: var(--primary); color: #fff; }
 /* 开始-结束时间并排选择 */
 .time-picker { display: flex; align-items: center; gap: 10px; }
 .time-picker select { flex: 1; }
-/* 分钟滚轮时间选择 */
-.wheel-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
-.wheel-label { color: var(--muted); font-size: 13px; font-weight: 600; }
-.wheel-time { display: inline-flex; align-items: center; gap: 4px; }
-.wheel-colon { font-size: 16px; font-weight: 800; color: var(--text); }
-.wheel-select { width: 62px; text-align: center; border: 1px solid #d9dee8; border-radius: 8px; padding: 5px 2px; font-size: 15px; font-weight: 700; background: #fff; }
+/* 分钟滚轮时间选择（紧凑版：下拉做小、收紧宽度与间距） */
+.wheel-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.wheel-label { color: var(--muted); font-size: 12px; font-weight: 600; }
+.wheel-time { display: inline-flex; align-items: center; gap: 3px; }
+.wheel-colon { font-size: 14px; font-weight: 800; color: var(--text); }
+.wheel-select { width: 48px; text-align: center; border: 1px solid #d9dee8; border-radius: 8px; padding: 4px 2px; font-size: 13px; font-weight: 700; background: #fff; }
 .wheel-select:focus { outline: none; border-color: var(--primary); box-shadow: var(--ring); }
+/* 每周上课星期勾选 chips */
+.wd-pick { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 4px; }
+.wd-chip { display: inline-flex; align-items: center; gap: 5px; padding: 6px 12px; border: 1px solid var(--line); border-radius: 10px; cursor: pointer; font-size: 13px; transition: background .15s ease, border-color .15s ease; }
+.wd-chip:hover { background: #f1f5f9; border-color: #bfdbfe; }
+.wd-chip input { margin: 0; width: 15px; height: 15px; accent-color: var(--primary); }
+.wd-chip:has(input:checked) { background: #eff6ff; border-color: var(--primary); color: var(--primary); font-weight: 700; }
 /* 台账时间范围筛选（并入顶部选择器同一行） */
 .range-bar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin: 4px 0 16px; }
 .range-bar label { font-size: 13px; font-weight: 700; }
@@ -321,9 +347,7 @@ button.primary.danger:hover { background: #a93226; }
   table { min-width: 560px; }
   th, td { padding: 10px 10px; font-size: 13px; }
   /* 学生上课情况四列在窄屏可滚动 */
-  .stu-week-head, .stu-week-row {
-    grid-template-columns: 90px 1fr 1fr 1fr; gap: 8px; padding: 9px 10px; font-size: 13px;
-  }
+  .sw-card-grid { grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 8px; }
   /* 弹窗贴边、全屏高、内边距收紧 */
   .modal-hidden.show { padding: 0; align-items: flex-end; }
   .modal-card { width: 100%; max-height: 92vh; border-radius: 20px 20px 0 0; }
@@ -416,6 +440,9 @@ button.primary.danger:hover { background: #a93226; }
 .class-students { color: var(--muted); font-size: 13px; margin-top: 5px; line-height: 1.5; }
 .class-rule { color: var(--primary); font-size: 13px; font-weight: 700; margin-top: 4px; line-height: 1.5; display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 18px; }
 .class-chev { flex: 0 0 auto; color: var(--muted); font-size: 18px; margin-top: 2px; }
+/* 标题行右侧：编辑 / 加课 / 排课 按钮组 */
+.class-head-actions { flex: 0 0 auto; display: flex; gap: 6px; flex-wrap: wrap; justify-content: flex-end; margin-top: 2px; }
+.class-head-actions .row-del { padding: 6px 12px; font-size: 13px; }
 .class-body { padding: 4px 20px 18px; border-top: 1px dashed var(--line); }
 .class-block { margin-top: 16px; }
 .class-block-title {
@@ -452,20 +479,17 @@ button.primary.danger:hover { background: #a93226; }
 .modal-more-title { font-size: 12px; font-weight: 700; color: var(--muted); letter-spacing: .04em; margin-bottom: 10px; }
 .modal-more-row { display: flex; gap: 10px; flex-wrap: wrap; }
 
-/* 学生上课情况：四列表头（姓名/科目/周几/时间） */
-.stu-week-head {
-  display: grid; grid-template-columns: 120px 1fr 1fr 1.2fr; gap: 12px;
-  padding: 10px 14px; font-size: 12px; font-weight: 700; color: var(--muted);
-  background: #f4f6fa; border: 1px solid var(--line); border-bottom: none;
-  border-radius: 12px 12px 0 0;
-}
-.stu-week-list { border-top: none; border-radius: 0 0 12px 12px; }
-.stu-week-row {
-  display: grid; grid-template-columns: 120px 1fr 1fr 1.2fr; gap: 12px;
-  align-items: center; padding: 10px 14px; border-bottom: 1px solid #eef2f7; font-size: 14px;
-}
-.stu-week-row .sw-name { font-weight: 700; }
-.stu-week-row .sw-subject, .stu-week-row .sw-weekday, .stu-week-row .sw-time { color: var(--muted); }
+/* 学生上课情况：与首页排课一致的卡片网格（项12） */
+.stu-week-list { border-top: none; border-radius: 0 0 12px 12px; padding: 12px; display: flex; flex-direction: column; gap: 14px; }
+.stu-week-card { display: flex; flex-direction: column; gap: 8px; }
+.stu-week-name { font-weight: 800; font-size: 15px; color: var(--text); }
+.sw-card-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: 10px; }
+.sw-card { background: #f6f9ff; border: 1px solid #e3ebfb; border-radius: 12px; padding: 10px 12px; transition: background .15s ease, border-color .15s ease; }
+.sw-card:hover { background: #eef4ff; border-color: #bfdbfe; }
+.sw-card-main { display: flex; flex-direction: column; gap: 2px; }
+.sw-card-name { font-weight: 700; font-size: 14px; color: var(--text); }
+.sw-card-sub { color: var(--muted); font-size: 12px; }
+.sw-card-meta { margin-top: 6px; font-size: 12px; font-weight: 700; color: var(--primary); }
 
 /* 台账模式切换 Tab：与视图切换同高、同态 */
 .mode-tabs { display: inline-flex; gap: 6px; margin-right: 8px; }
@@ -502,6 +526,13 @@ button.primary.danger:hover { background: #a93226; }
 .lesson-line .lesson-actions { margin-left: auto; display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
 .lesson-line .row-del.edit { border-color: #cbd5e1; color: #334155; }
 .lesson-line .row-del.edit:hover { background: #f1f5f9; }
+/* 项4 同步/撤回首页：同步用绿色主操作，撤回用橙色次操作 */
+.row-del.sync { border-color: #b7d7b0; color: #15803d; font-weight: 700; }
+.row-del.sync:hover { background: #eef7ec; }
+.row-del.unsync { border-color: #fcd9a8; color: #b45309; }
+.row-del.unsync:hover { background: #fef3c7; }
+.small-btn.sync { background: #16a34a; color: #fff; border-color: #16a34a; font-weight: 700; }
+.small-btn.sync:hover { background: #15803d; border-color: #15803d; color: #fff; }
 .lesson-line .lesson-room + .lesson-actions { margin-left: auto; }
 .lesson-line .lesson-tag + .lesson-actions { margin-left: auto; }
 
@@ -592,9 +623,8 @@ tbody tr:hover { background: #f8faff; }
 .year-card { transition: box-shadow .15s ease, border-color .15s ease; }
 .year-card:hover { border-color: #bfdbfe; box-shadow: 0 8px 20px rgba(31, 45, 75, .08); }
 
-/* 学生周面板：表头与行对齐、悬停行高亮 */
-.stu-week-row { transition: background .12s ease; }
-.stu-week-row:hover { background: #f5f8ff; }
+/* 学生周面板：卡片悬停高亮 */
+.sw-card { transition: background .12s ease, border-color .12s ease; }
 .stu-week-toolbar input[type="search"],
 .stu-week-toolbar input[type="text"] {
   border: 1px solid #d9dee8; border-radius: 12px; padding: 9px 12px; background: #fff; height: 40px;
@@ -686,3 +716,55 @@ tbody tr:hover { background: #f8faff; }
 
 /* 加课补课说明行（项6） */
 .extra-reason { font-size: 12.5px; color: #7c3aed; padding: 2px 18px 8px; }
+
+/* ===== 项2：添加到主屏幕引导条（登录卡片底部） ===== */
+.homescreen-tip {
+  margin-top: 22px; padding: 14px 16px; border-radius: 14px;
+  background: #eff6ff; border: 1px dashed #93c5fd; color: #334155; line-height: 1.7;
+}
+.homescreen-tip .hs-title { font-weight: 800; font-size: 14px; color: var(--primary); margin-bottom: 6px; }
+.homescreen-tip .hs-step { font-size: 12.5px; color: #475569; margin-top: 3px; }
+
+/* ===== 项1/5/6：响应式可读性、字号阶梯、按钮配色分级、触控优化（第三轮精修） ===== */
+/* 根字号随视口阶梯：桌面舒适、手机不挤；页面仍允许双指缩放（viewport 未锁） */
+html { font-size: 16px; }
+@media (max-width: 980px) { html { font-size: 15.5px; } }
+@media (max-width: 768px) { html { font-size: 15px; } }
+@media (max-width: 420px) { html { font-size: 14.5px; } }
+
+/* 正文与表格在手机上更易读：行高放宽、不小于可读字号 */
+@media (max-width: 768px) {
+  body { line-height: 1.65; }
+  .lesson-meta, .class-students, .class-rule { font-size: 13.5px; }
+  td, th { font-size: 13.5px; }
+  .stat-value { font-size: 28px; }
+  .section-head h2 { font-size: 18px; }
+  /* 主操作按钮通栏更易点，次要按钮保持可点尺寸 */
+  .primary, .ghost { min-height: 44px; font-size: 15px; }
+  .small-btn { min-height: 42px; font-size: 14px; }
+  /* 输入框触控高度 */
+  .field input, .field select, .field textarea,
+  .range-bar select, .range-bar input,
+  .stu-week-toolbar input, .mini-actions input { min-height: 44px; font-size: 15px; }
+  /* 节次网格整表横向滑动，首列时段可横向跟随，不挤压 */
+  .grid-wrap { -webkit-overflow-scrolling: touch; }
+  /* 班级卡片标题行按钮允许换行，不溢出 */
+  .class-head-actions { width: 100%; justify-content: flex-start; margin-top: 8px; }
+  .class-head { flex-wrap: wrap; }
+}
+
+/* 按钮配色分级：主操作蓝、同步绿、撤回橙、危险红、次操作描边灰，语义一眼可辨 */
+.small-btn.sync { background: var(--green); color: #fff; border-color: var(--green); font-weight: 700; }
+.small-btn.sync:hover { background: #15803d; border-color: #15803d; color: #fff; }
+.row-del.sync { border-color: #bbf7d0; background: #f0fdf4; color: #15803d; font-weight: 700; }
+.row-del.sync:hover { background: #dcfce7; }
+.row-del.unsync { border-color: #fde68a; background: #fffbeb; color: #b45309; }
+.row-del.unsync:hover { background: #fef3c7; }
+
+/* 可点元素按压反馈统一，避免无响应感 */
+.small-btn:active, .row-del:active, .primary:active, .ghost:active, .nav button:active { transform: translateY(1px); }
+
+/* 弹窗在手机上内容不被键盘遮挡，底部留安全距 */
+@media (max-width: 768px) {
+  .modal-body { padding-bottom: calc(16px + env(safe-area-inset-bottom)); }
+}

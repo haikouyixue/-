@@ -23,7 +23,13 @@
   <meta name="twitter:description" content="多人共享 · 排课 / 签到 / 台账 云端同步。" />
   <meta name="twitter:image" content="https://haikouyixue.github.io/og-image.png" />
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Crect width='100' height='100' rx='20' fill='%232563eb'/%3E%3Ctext x='50' y='64' font-size='32' text-anchor='middle' fill='white' font-family='sans-serif' font-weight='bold'%3E%E6%98%93%E5%AD%A6%3C/text%3E%3C/svg%3E" />
-  <link rel="stylesheet" href="styles.css?v=49" />
+  <!-- 桌面快捷模块：添加到主屏幕后像 App 一样打开，直接进入登录页 -->
+  <link rel="manifest" href="manifest.json" />
+  <link rel="apple-touch-icon" href="icon-192.png" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+  <link rel="stylesheet" href="styles.css?v=51" />
 </head>
 <body>
   <div class="app-shell" id="appShell" style="display:none">
@@ -52,7 +58,7 @@
           <span id="syncBadge" class="sync-badge" title="云端同步状态">云端未连接</span>
           <button class="ghost" id="refreshCloud" title="从云端拉取其他老师的最新改动">刷新同步</button>
           <button class="ghost" id="resetDemo">重置数据</button>
-          <button class="ghost" id="switchTeacher">切换老师</button>
+          <button class="ghost" id="switchTeacher" title="保存后退出登录，回到登录页">退出登录</button>
           <button class="primary" id="primaryAction">新建排课</button>
         </div>
         <p class="sync-hint">数据以云端为准：录完或换设备后，点一次「刷新同步」即可看到其他老师的最新内容；本机仅作缓存。</p>
@@ -98,6 +104,13 @@
           </div>
         </div>
       </div>
+      <!-- 添加到手机主屏幕：像 App 一样点开直接进登录页 -->
+      <div class="homescreen-tip" id="homescreenTip">
+        <div class="hs-title">📱 添加到手机主屏幕，一键打开</div>
+        <div class="hs-step">Android（Chrome）：点浏览器右上角「⋮」→「添加到主屏幕 / 安装应用」。</div>
+        <div class="hs-step">iPhone（Safari）：点底部「分享」→「添加到主屏幕」。</div>
+        <div class="hs-step">添加后桌面出现「易学」图标，点开直接进入本登录页，无需再输网址。</div>
+      </div>
     </div>
   </div>
 
@@ -115,6 +128,6 @@
   <div id="toast" class="toast" role="status"></div>
   <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/dist/umd/supabase.min.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js"></script>
-  <script src="app.js?v=49"></script>
+  <script src="app.js?v=51"></script>
 </body>
 </html>
