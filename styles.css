@@ -164,7 +164,7 @@ button.primary.danger:hover { background: #a93226; }
   padding: 8px 6px; text-align: center; display: flex; flex-direction: column; gap: 2px; justify-content: center;
 }
 .pg-axis .po-no { font-weight: 800; font-size: 15px; color: var(--text); }
-.pg-axis .po-time { color: var(--muted); font-weight: 700; font-size: 12px; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.pg-axis .po-time { color: var(--text); font-weight: 800; font-size: 14px; white-space: nowrap; font-variant-numeric: tabular-nums; }
 .pg-cell {
   border-left: 1px solid var(--line); border-top: 1px dashed var(--line);
   min-height: 96px; padding: 6px; background: #fff;
@@ -207,6 +207,14 @@ button.primary.danger:hover { background: #a93226; }
 .pg-block.tinted.mine .pb-actions .small-btn:hover { background: rgba(255,255,255,.28); color: #fff; }
 .pg-block.tinted.other .pb-name { font-weight: 600; }
 .pg-block.tinted.other .pb-teacher, .pg-block.tinted.other .pb-room { font-weight: 600; }
+/* 我的课表按班级分色：浅底深字，边框随底色略深 */
+.pg-block.tinted.tint { border: 1.5px solid rgba(31,45,75,.14); box-shadow: 0 2px 8px rgba(31,45,75,.10); }
+.pg-block.tinted.tint .pb-name { font-weight: 800; font-size: 14px; color: #1e293b; }
+.pg-block.tinted.tint .pb-sub { color: #475569; font-weight: 600; }
+.pg-block.tinted.tint .pb-teacher, .pg-block.tinted.tint .pb-room { font-weight: 700; }
+.pg-block.tinted.tint .pb-sync button { border-color: #c7d6f5; background: #fff; color: var(--primary); }
+.pg-block.tinted.tint .pb-actions .small-btn { background: #fff; color: var(--text); border-color: #d4dbe8; }
+.pg-block.tinted.tint .pb-actions .small-btn:hover { background: #f1f5f9; color: var(--text); }
 .pg-block.tinted .pb-sync button {
   border: 1px solid #c7d6f5; background: #fff; color: var(--primary);
 }
@@ -268,8 +276,13 @@ button.primary.danger:hover { background: #a93226; }
 .stu-week-table table th, .stu-week-table table td { white-space: nowrap; }
 .stu-week-table table td:first-child { font-weight: 600; }
 /* 签到点名表：课程/日期/星期/上课时间四列一行排开，不跨行；学生/考勤逐人清单列允许每行一人 */
+/* 签到点名表：课程名加粗突出，学生名单更大更醒目 */
+.att-table .att-course { font-size: 15.5px; font-weight: 800; color: var(--text); }
+.att-table .att-students { font-size: 16px; font-weight: 700; color: var(--primary); white-space: normal; line-height: 1.7; }
 .att-table th:nth-child(-n+4), .att-table td:nth-child(-n+4) { white-space: nowrap; }
 .att-table td .ledger-row { white-space: normal; }
+/* 按班级台账「学生」列：多人名单允许换行 */
+.ledger-students { white-space: normal; line-height: 1.7; }
 .empty { padding: 34px; text-align: center; color: var(--muted); background: #eef1f8; border-radius: 16px; }
 .empty.small { padding: 16px; font-size: 12px; }
 .ledger-row { padding: 3px 0; font-size: 15px; line-height: 1.6; }

@@ -462,7 +462,7 @@ function isMineLesson(l, teacherId) {
 function isVisibleLesson(l) { return !l.skipped; }
 // 新建学生对象（各录入入口共用，字段保持一致）
 function createStudent(name, extra = {}) {
-  return { id: 's' + Date.now() + Math.floor(Math.random() * 100000), name, parent: '', phone: '', remark: '', subject: '', attended: 0, ...extra };
+  return { id: 's' + Date.now() + Math.floor(Math.random() * 100000), name, parent: '', phone: '', remark: '', subject: '', attended: 0, archived: false, ...extra };
 }
 // 考勤状态徽标（签到页与上课数据台账共用）
 function statusBadgeHtml(s) {
@@ -472,6 +472,12 @@ function statusBadgeHtml(s) {
 function lessonStudentIds(lesson) {
   if (lesson.kind === 'extra' && Array.isArray(lesson.studentIds)) return lesson.studentIds;
   return data.courses.find(c => c.id === lesson.courseId)?.students || [];
+}
+// 台账用花名册：当前班学生 ∪ 该节已有考勤记录的学生（退出/退班学生的历史考勤仍保留显示）
+function rosterForLesson(lesson) {
+  const base = lessonStudentIds(lesson);
+  const extra = Object.keys(lesson.attendance || {}).filter(sid => !base.includes(sid));
+  return [...base, ...extra];
 }
 // 额外课无所属班级时的展示名
 function lessonTitle(l) { return l.title || (l.kind === 'extra' ? '额外课' : courseName(l.courseId)); }
@@ -872,6 +878,14 @@ function courseNameColor(courseId) {
   for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) >>> 0;
   return NAME_COLORS[h % NAME_COLORS.length];
 }
+// 我的课表：按班级取一个柔和浅色底（同班级同色），深字保证可读
+const BLOCK_TINTS = ['#e3e9f8', '#e6f4ea', '#f3e8ff', '#fdeee2', '#e0f2f7', '#fce7ef', '#eef4d9', '#e6e7fb'];
+function blockTint(courseId) {
+  let h = 0;
+  const s = String(courseId || 'x');
+  for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) >>> 0;
+  return BLOCK_TINTS[h % BLOCK_TINTS.length];
+}
 // 课次开始时间落在哪个固定节次（按开始时刻归属；跨节次取开始节）
 function periodIndexOf(timeStr) {
   if (!timeStr) return -1;
@@ -929,10 +943,20 @@ function periodBlock(l, showSync) {
     </div>`;
   }
   // 本人课：暖靛蓝实底白字凸显；其他老师课：统一浅灰底 + 统一灰色班级名（不再按班彩色）
+  // 我的课表（showSync=true）：按班级给不同浅色底区分；首页排课（showSync=false）维持蓝/灰
   const mine = isMineLesson(l);
-  const bg = mine ? '#1d3f9e' : '#eceef3';
-  const nameColor = mine ? '#ffffff' : '#5b6472';
-  const subColor = mine ? '#d6e0f7' : '#5b6472';
+  let bg, nameColor, subColor;
+  if (showSync && mine) {
+    // 我的课表：同班级同色，浅色底 + 深字，彼此可区分
+    const cid = (l.kind === 'extra' || !l.courseId) ? ('extra_' + (l.creatorId || '')) : l.courseId;
+    bg = blockTint(cid);
+    nameColor = '#1e293b';
+    subColor = '#475569';
+  } else {
+    bg = mine ? '#1d3f9e' : '#eceef3';
+    nameColor = mine ? '#ffffff' : '#5b6472';
+    subColor = mine ? '#d6e0f7' : '#5b6472';
+  }
   const name = lessonDisplayName(l);
   const syncBtn = showSync
     ? (l.published
@@ -951,7 +975,8 @@ function periodBlock(l, showSync) {
     <button class="small-btn" onclick="event.stopPropagation();openRescheduleLesson('${l.id}')">本节调课</button>
     <button class="small-btn warn" onclick="event.stopPropagation();skipLesson('${l.id}')">本节停课</button>
   </div>` : '';
-  return `<div class="pg-block tinted ${mine ? 'mine' : 'other'}" style="background:${bg}">
+  const tinted = showSync && mine;
+  return `<div class="pg-block tinted ${tinted ? 'tint' : (mine ? 'mine' : 'other')}" style="background:${bg}">
     <div class="pb-name" style="color:${nameColor}">${name}</div>
     ${subLine}
     ${actLine}
@@ -1097,10 +1122,10 @@ function dashboard() {
   content.innerHTML = `
     <div class="grid grid-2">
       <button class="card stat-card" onclick="openDetail('teachers')">
-        <div class="stat-label">在册老师</div><div class="stat-value">${data.teachers.length}</div><div class="stat-note">点击查看老师信息与联系方式</div>
+        <div class="stat-label">在册老师</div><div class="stat-value">${data.teachers.filter(t => !t.archived).length}</div><div class="stat-note">点击查看老师信息与联系方式</div>
       </button>
       <button class="card stat-card" onclick="openDetail('students')">
-        <div class="stat-label">在读学生</div><div class="stat-value">${data.students.length}</div><div class="stat-note">点击查看学生、家长与备注</div>
+        <div class="stat-label">在读学生</div><div class="stat-value">${data.students.filter(s => !s.archived).length}</div><div class="stat-note">点击查看学生、家长与备注</div>
       </button>
     </div>
     <div class="card">
@@ -1174,14 +1199,33 @@ window.openDetail = function(kind) { detailTarget = kind; render(); };
 window.switchWeek = function(delta) { weekOffset = weekOffset + delta; render(); };
 window.backThisWeek = function() { weekOffset = 0; render(); };
 function teacherDirectory() {
-  content.innerHTML = `<div class="card"><div class="section-head"><h2>在册老师</h2><div class="mini-actions"><button class="primary" onclick="openAddTeacher()">新增老师</button><button class="small-btn" onclick="openDetail(null)">返回概览</button></div></div><div class="table-wrap"><table><thead><tr><th style="width:48px">序号</th><th>老师</th><th>电话</th><th>任课班级</th><th>操作</th></tr></thead><tbody>${data.teachers.map((t, ti) => {
+  const active = data.teachers.filter(t => !t.archived);
+  content.innerHTML = `<div class="card"><div class="section-head"><h2>在册老师</h2><div class="mini-actions"><button class="primary" onclick="openAddTeacher()">新增老师</button><button class="small-btn" onclick="openDetail(null)">返回概览</button></div></div><div class="table-wrap"><table><thead><tr><th style="width:48px">序号</th><th>老师</th><th>电话</th><th>任课班级</th><th>操作</th></tr></thead><tbody>${active.map((t, ti) => {
     const courses = data.courses.filter(c => c.teacherId === t.id);
-    return `<tr><td class="seq">${ti + 1}</td><td><strong>${t.name}</strong></td><td>${t.phone}</td><td>${courses.map(c => c.name).join('、') || '暂无班级'}</td><td><div class="mini-actions"><button class="small-btn" onclick="editTeacher('${t.id}')">编辑</button></div></td></tr>`;
-  }).join('')}</tbody></table></div></div>`;
+    return `<tr><td class="seq">${ti + 1}</td><td><strong>${t.name}</strong></td><td>${t.phone}</td><td>${courses.map(c => c.name).join('、') || '暂无班级'}</td><td><div class="mini-actions"><button class="small-btn" onclick="editTeacher('${t.id}')">编辑</button><button class="small-btn danger" onclick="archiveTeacher('${t.id}')">删除</button></div></td></tr>`;
+  }).join('') || '<tr><td colspan="5" class="empty small">暂无在册老师</td></tr>'}</tbody></table></div></div>`;
 }
+// 软删除老师：仅隐藏档案，不删除其班级、课次与历史考勤
+window.archiveTeacher = function(id) {
+  const t = data.teachers.find(x => x.id === id);
+  if (!t) return;
+  const courseCount = data.courses.filter(c => c.teacherId === id).length;
+  if (!confirm(`将把「${t.name}」从在册老师列表移除（仅隐藏档案，其班级、课次与历史签到考勤全部保留，不会被删除）。\n\n确认移除？`)) return;
+  t.archived = true;
+  saveData(data); closeModal(); render(); toast('老师档案已移除（历史记录保留）');
+};
 function studentDirectory() {
-  content.innerHTML = `<div class="card"><div class="section-head"><h2>在读学生</h2><div class="mini-actions"><button class="primary" onclick="openAddStudent()">新增学生</button><button class="small-btn" onclick="openDetail(null)">返回概览</button></div></div><div class="table-wrap"><table><thead><tr><th style="width:48px">序号</th><th>学生</th><th>家长称呼</th><th>联系电话</th><th>备注（学生特点 / 学习情况）</th><th>操作</th></tr></thead><tbody>${data.students.map((s, si) => `<tr><td class="seq">${si + 1}</td><td><strong>${s.name}</strong></td><td>${s.parent || '—'}</td><td>${s.phone || '—'}</td><td><input class="remark-input" value="${s.remark || ''}" placeholder="如：基础薄弱、需多练计算" onchange="setStudentRemark('${s.id}',this.value)" /></td><td><button class="small-btn" onclick="editStudent('${s.id}')">编辑</button></td></tr>`).join('')}</tbody></table></div></div>`;
+  const active = data.students.filter(s => !s.archived);
+  content.innerHTML = `<div class="card"><div class="section-head"><h2>在读学生</h2><div class="mini-actions"><button class="primary" onclick="openAddStudent()">新增学生</button><button class="small-btn" onclick="openDetail(null)">返回概览</button></div></div><div class="table-wrap"><table><thead><tr><th style="width:48px">序号</th><th>学生</th><th>家长称呼</th><th>联系电话</th><th>备注（学生特点 / 学习情况）</th><th>操作</th></tr></thead><tbody>${active.map((s, si) => `<tr><td class="seq">${si + 1}</td><td><strong>${s.name}</strong></td><td>${s.parent || '—'}</td><td>${s.phone || '—'}</td><td><input class="remark-input" value="${s.remark || ''}" placeholder="如：基础薄弱、需多练计算" onchange="setStudentRemark('${s.id}',this.value)" /></td><td><div class="mini-actions"><button class="small-btn" onclick="editStudent('${s.id}')">编辑</button><button class="small-btn danger" onclick="archiveStudent('${s.id}')">删除</button></div></td></tr>`).join('') || '<tr><td colspan="6" class="empty small">暂无在读学生</td></tr>'}</tbody></table></div></div>`;
 }
+// 软删除学生：仅隐藏档案，不删除其历史签到/上课记录
+window.archiveStudent = function(id) {
+  const s = data.students.find(x => x.id === id);
+  if (!s) return;
+  if (!confirm(`将把「${s.name}」从在读学生列表移除（仅隐藏档案，其历史签到、上课与考勤记录全部保留，不会被删除）。\n\n确认移除？`)) return;
+  s.archived = true;
+  saveData(data); closeModal(); render(); toast('学生档案已移除（历史记录保留）');
+};
 window.setStudentRemark = function(id, val) {
   const s = data.students.find(x => x.id === id);
   if (!s) return;
@@ -1731,7 +1775,7 @@ function attendance() {
   if (attendanceTab === 'pending') {
     // pending list
     html += `<div class="section-head" style="margin-top:8px"><h3>待点名课程 ${pageTitle()}</h3><span class="stat-note" style="color:#e0564a">只显示当前视图范围内的签到课程</span></div><div class="table-wrap"><table class="att-table"><thead><tr><th style="width:48px">序号</th><th>课程</th><th>日期</th><th>星期</th><th>上课时间</th><th>学生</th><th>操作</th></tr></thead><tbody>${pending.map((l, pi) => {
-      return `<tr><td class="seq">${pi + 1}</td><td>${l.title}</td><td>${l.date}</td><td>${weekdayLabel(l.date)}</td><td>${l.time}</td><td>${lessonStudentIds(l).map(studentName).join('、') || '未分配'}</td><td><div class="mini-actions"><button class="small-btn success" onclick="openAttendance('${l.id}')">签到点名</button><button class="small-btn" onclick="openRescheduleLesson('${l.id}')">本节调课</button><button class="small-btn warn" onclick="skipLesson('${l.id}')">本节停课</button></div></td></tr>`;
+      return `<tr><td class="seq">${pi + 1}</td><td><strong class="att-course">${l.title}</strong></td><td>${l.date}</td><td>${weekdayLabel(l.date)}</td><td class="schedule-time">${l.time}</td><td class="att-students">${lessonStudentIds(l).map(studentName).join('、') || '未分配'}</td><td><div class="mini-actions"><button class="small-btn success" onclick="openAttendance('${l.id}')">签到点名</button><button class="small-btn" onclick="openRescheduleLesson('${l.id}')">本节调课</button><button class="small-btn warn" onclick="skipLesson('${l.id}')">本节停课</button></div></td></tr>`;
     }).join('') || '<tr><td colspan="7">暂无待点名课程</td></tr>'}</tbody></table></div>`;
   } else {
     // completed list
@@ -1741,7 +1785,7 @@ function attendance() {
         const reason = l.attendance?.[sid] === 'leave' && l.leaveReason?.[sid] ? ` <span class="stat-note">（${l.leaveReason[sid]}）</span>` : '';
         return `<div class="ledger-row">${s?.name || sid}：${statusBadgeHtml(l.attendance?.[sid])}${reason}</div>`;
       }).join('');
-      return `<tr><td class="seq">${di + 1}</td><td>${l.title}</td><td>${l.date}</td><td>${weekdayLabel(l.date)}</td><td>${l.time}</td><td>${rows}</td><td><div class="mini-actions"><span class="badge green">完成</span><button class="small-btn" onclick="openAttendance('${l.id}')">编辑</button></div></td></tr>`;
+      return `<tr><td class="seq">${di + 1}</td><td><strong class="att-course">${l.title}</strong></td><td>${l.date}</td><td>${weekdayLabel(l.date)}</td><td class="schedule-time">${l.time}</td><td>${rows}</td><td><div class="mini-actions"><span class="badge green">完成</span><button class="small-btn" onclick="openAttendance('${l.id}')">编辑</button></div></td></tr>`;
     }).join('') || '<tr><td colspan="7">暂无已点名课程</td></tr>'}</tbody></table></div>`;
   }
   html += '</div>';
@@ -1852,9 +1896,13 @@ function myStudents() {
 
 function lessonData() {
   const myCourses = data.courses.filter(c => c.teacherId === currentTeacherId).sort(byCourseOrder);
-  // 本老师名下全部学生（按学生视角用）
+  // 本老师名下全部学生（按学生视角用）：当前班学生 ∪ 历史考勤里出现过的学生（退出学生仍可查历史）
   const allMyStudentIds = new Set();
   myCourses.forEach(c => (c.students || []).forEach(sid => allMyStudentIds.add(sid)));
+  data.lessons.forEach(l => {
+    if (l.teacherId !== currentTeacherId) return;
+    Object.keys(l.attendance || {}).forEach(sid => allMyStudentIds.add(sid));
+  });
   // 班级下拉（按班级视角用）
   const courseOptions = ['<option value="">选择班级</option>']
     .concat(myCourses.map(c => `<option value="${c.id}" ${c.id === ledgerCourseId ? 'selected' : ''}>${c.name}</option>`))
@@ -1931,7 +1979,7 @@ function renderLedgerByCourse(myCourses) {
     const summary = {};
     (course.students || []).forEach(sid => { summary[sid] = { present: 0, leave: 0 }; });
     courseLessons.forEach(l => {
-      lessonStudentIds(l).forEach(sid => {
+      rosterForLesson(l).forEach(sid => {
         summary[sid] = summary[sid] || { present: 0, leave: 0 };
         const st = l.attendance?.[sid];
         if (st === 'present') summary[sid].present++;
@@ -1940,7 +1988,7 @@ function renderLedgerByCourse(myCourses) {
     });
     let cPresent = 0, cLeave = 0;
     const rows = courseLessons.map((l, li) => {
-      const lessonSids = lessonStudentIds(l);
+      const lessonSids = rosterForLesson(l);
       const studentCells = lessonSids.map(sid => {
         const s = data.students.find(x => x.id === sid);
         const sm = summary[sid] || { present: 0, leave: 0 };
@@ -1949,12 +1997,12 @@ function renderLedgerByCourse(myCourses) {
       }).join('');
       const studentNames = lessonSids.map(sid => {
         const s = data.students.find(x => x.id === sid);
-        return s?.name || sid;
-      }).join('、');
+        return `<div class="ledger-row">${s?.name || sid}</div>`;
+      }).join('');
       const p = lessonSids.filter(sid => l.attendance?.[sid] === 'present').length;
       const lv = lessonSids.filter(sid => l.attendance?.[sid] === 'leave').length;
       cPresent += p; cLeave += lv;
-      return `<tr><td class="seq">${li + 1}</td><td><strong>${course.name}</strong></td><td>${studentNames || '—'}</td><td class="schedule-date">${l.date}</td><td class="schedule-time">${l.time}</td><td>${studentCells || '—'}</td><td><span class="badge green">${p} 次</span></td><td><span class="badge orange">${lv} 次</span></td><td><button class="small-btn" onclick="openAttendance('${l.id}')">编辑</button></td></tr>`;
+      return `<tr><td class="seq">${li + 1}</td><td><strong>${course.name}</strong></td><td class="ledger-students">${studentNames || '—'}</td><td class="schedule-date">${l.date}</td><td class="schedule-time">${l.time}</td><td>${studentCells || '—'}</td><td><span class="badge green">${p} 次</span></td><td><span class="badge orange">${lv} 次</span></td><td><button class="small-btn" onclick="openAttendance('${l.id}')">编辑</button></td></tr>`;
     }).join('') || '<tr><td colspan="9">该班级在所选时间范围内暂无上课记录</td></tr>';
     totalPresent += cPresent; totalLeave += cLeave;
     return `<div class="section-head" style="margin-top:14px"><h3>${course.name}</h3><div class="mini-actions"><span class="badge blue">${courseLessons.length} 次课</span><span class="badge green">上课 ${cPresent} 次</span><span class="badge orange">请假 ${cLeave} 次</span><button class="small-btn" onclick="exportLedgerCsv('${course.id}')">导出 Excel</button></div></div>
@@ -1970,13 +2018,18 @@ function renderLedgerByStudent() {
   const myCourses = data.courses.filter(c => c.teacherId === currentTeacherId);
   const pool = new Set();
   myCourses.forEach(c => (c.students || []).forEach(sid => pool.add(sid)));
+  // 历史考勤里出现过的学生（退出/退班学生仍可按名字查到历史）
+  data.lessons.forEach(l => {
+    if (l.teacherId !== currentTeacherId) return;
+    Object.keys(l.attendance || {}).forEach(sid => pool.add(sid));
+  });
   let targetSids = ledgerStudentId && pool.has(ledgerStudentId) ? [ledgerStudentId] : [...pool];
   if (!targetSids.length) return '<div class="empty">暂无可查看的学生，先在「我的班级」添加学生并排课</div>';
 
   let present = 0, leave = 0;
   const rowsHtml = targetSids.map(sid => {
     const student = data.students.find(s => s.id === sid);
-    const myLessons = data.lessons.filter(l => l.teacherId === currentTeacherId && inLedgerRange(l.date) && isVisibleLesson(l) && lessonStudentIds(l).includes(sid))
+    const myLessons = data.lessons.filter(l => l.teacherId === currentTeacherId && inLedgerRange(l.date) && isVisibleLesson(l) && rosterForLesson(l).includes(sid))
       .sort((a, b) => a.date.localeCompare(b.date) || a.time.localeCompare(b.time));
     let p = 0, lv = 0;
     myLessons.forEach(l => {
@@ -2006,7 +2059,7 @@ function overlaps(a, b) {
 window.openAttendance = function(lessonId) {
   const lesson = data.lessons.find(l => l.id === lessonId);
   const course = data.courses.find(c => c.id === lesson.courseId);
-  const rows = lessonStudentIds(lesson).map(sid => {
+  const rows = rosterForLesson(lesson).map(sid => {
     const student = data.students.find(s => s.id === sid);
     const current = lesson.attendance[sid] || 'present';
     const reason = (lesson.leaveReason && lesson.leaveReason[sid]) || '';
@@ -2172,13 +2225,14 @@ function renderLogin() {
   applyGate();
   const list = $('#loginTeacherList');
   const empty = $('#loginEmpty');
-  if (!data.teachers.length) {
+  const activeTeachers = data.teachers.filter(t => !t.archived);
+  if (!activeTeachers.length) {
     list.innerHTML = '';
     empty.style.display = 'block';
     return;
   }
   empty.style.display = 'none';
-  list.innerHTML = data.teachers.map(t => `
+  list.innerHTML = activeTeachers.map(t => `
     <div class="login-item" role="button" tabindex="0" data-login-teacher="${t.id}" onclick="askPasscode('${t.id}')">
       <div class="login-avatar">${(t.name || '?').slice(0, 1)}</div>
       <div class="login-info">
@@ -2576,7 +2630,7 @@ window.openClassForm = function(courseId) {
   const editingLesson = editing ? data.lessons.find(l => l.courseId === editing.id) : null;
   const defStart = editingLesson ? editingLesson.time.split('-')[0] : '19:00';
   const defEnd = editingLesson ? editingLesson.time.split('-')[1] : '20:30';
-  const existing = data.students.map(s => `<label class="pick-row"><input type="checkbox" data-student value="${s.id}" ${editing && editing.students.includes(s.id) ? 'checked' : ''}><span class="pick-name">${s.name}</span>${s.gender ? `<span class="pick-sub">${s.gender}</span>` : ''}</label>`).join('');
+  const existing = data.students.filter(s => !s.archived).map(s => `<label class="pick-row"><input type="checkbox" data-student value="${s.id}" ${editing && editing.students.includes(s.id) ? 'checked' : ''}><span class="pick-name">${s.name}</span>${s.gender ? `<span class="pick-sub">${s.gender}</span>` : ''}</label>`).join('');
   const mode = editing?.repeatMode || 'once';
   // 旧规则编辑时转成 weekly + 勾选星期；新班级默认单次
   const defWeekdays = editing ? legacyWeekdays(editing) : [];
@@ -2926,7 +2980,7 @@ window.openExtraLesson = function(editLesson, presetCourseId) {
   const courseOptions = ['<option value="">不关联班级（单独点名这一节）</option>']
     .concat(myCourses.map(c => `<option value="${c.id}" ${l && l.courseId === c.id ? 'selected' : ''}>${c.name}（${(c.students || []).length} 名学生）</option>`))
     .join('');
-  const existing = data.students.map(s => `<label class="pick-row"><input type="checkbox" value="${s.id}" data-ex-student ${l && (l.studentIds || []).includes(s.id) ? 'checked' : ''}><span class="pick-name">${s.name}</span></label>`).join('');
+  const existing = data.students.filter(s => !s.archived).map(s => `<label class="pick-row"><input type="checkbox" value="${s.id}" data-ex-student ${l && (l.studentIds || []).includes(s.id) ? 'checked' : ''}><span class="pick-name">${s.name}</span></label>`).join('');
   const [es, ee] = (l?.time || '19:00-20:30').split('-');
   const defStartDate = l?.date || todayLocal();
   const placeholderTitle = l?.title || `例如：${data.courses.find(c=>c.id===presetCourseId)?.name || '本班'} 额外加一节复习`;
