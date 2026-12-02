@@ -81,6 +81,7 @@ h1 { margin: 0; font-size: 26px; font-weight: 800; letter-spacing: -.01em; }
 .sync-badge.online { background: #e6f4ea; color: #1e7e34; }
 .sync-badge.syncing { background: #fff4e0; color: #b8770f; }
 .sync-badge.offline { background: var(--danger-soft); color: var(--danger); }
+.sync-hint { width: 100%; margin: 10px 0 0; font-size: 12.5px; line-height: 1.6; color: #6b7280; background: #f4f6f8; border-left: 3px solid #2563eb; padding: 8px 12px; border-radius: 6px; }
 @media (max-width: 720px) { .topbar-actions { flex-wrap: wrap; } .sync-badge { order: -1; } }
 .content { display: flex; flex-direction: column; gap: 18px; min-width: 0; }
 .grid { display: grid; gap: 16px; }
