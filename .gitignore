@@ -1,0 +1,17 @@
+# 历史版本压缩包（不入库，仓库只保留当前源码）
+xingya-pages*.zip
+星芽教培-交接包.zip
+
+# 交接包 / 待上传 / 产品介绍PPT 等非线上文件
+交接包/
+待上传/
+产品介绍PPT/
+
+# 本地工具临时产物
+.tmp-tool-results/
+.netlify/
+
+# 系统与编辑器
+.DS_Store
+Thumbs.db
+*.log

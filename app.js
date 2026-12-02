@@ -1,0 +1,2287 @@
+const STORAGE_KEY = 'edu-demo-v3';
+// 单一老师工作台：无机构端/管理员角色，首页即课表概览
+const VIEWS = ['dashboard', 'myClasses', 'mySchedule', 'myStudents', 'attendance', 'notifications', 'data'];
+
+// ===== 云端共享存储（Supabase）=====
+// 把下面两项填好即可开启跨设备共享；留空则退回本机单机模式。
+// 建库步骤见 README「云端共享」一节。
+const SUPABASE_URL = 'https://ryoepclfewaiaonywnue.supabase.co';
+const SUPABASE_ANON_KEY = 'sb_publishable_M1V1dRPaMWi99P_TFwWZmA_csHDy5mw';
+const CLOUD_TABLE = 'edu_state'; // 表名（与建表 SQL 一致）
+const CLOUD_ROW_ID = 'main';    // 全机构共用一条记录
+const DELETED_KEY = 'edu-demo-v3-deleted-ids'; // 已删除记录 id 黑名单（防云端合并回灌）
+
+let sb = null;
+let sbReady = false;
+let cloudTimer = null;
+let lastCloudJson = ''; // 上次成功上云的快照，避免重复写
+// 防倒灌：本会话启动时的本地快照。云端为空时，只有本机相对此快照发生了本次
+// 新建/改动（用户亲手操作）才允许上云；纯残留旧缓存（与快照一致）绝不回灌。
+let sessionBaselineJson = '';
+let dirtyThisSession = false; // 本会话是否有过用户改动（saveData 置真）
+// 已被本机删除的记录 id 黑名单：合并云端时跳过这些 id，避免本地删除后被云端同 id 旧记录并回。
+// 覆盖 teachers / courses / lessons / students 全部集合；持久化到本地，刷新后仍生效。
+let deletedIds = new Set(JSON.parse(localStorage.getItem(DELETED_KEY) || '[]'));
+function persistDeletedIds() {
+  try { localStorage.setItem(DELETED_KEY, JSON.stringify([...deletedIds])); } catch (e) {}
+}
+function markDeleted(ids) {
+  (ids || []).forEach(id => { if (id) deletedIds.add(id); });
+  persistDeletedIds();
+}
+function purgeDeleted(arr) {
+  return (arr || []).filter(x => x && x.id && !deletedIds.has(x.id));
+}
+
+function initCloud() {
+  if (!SUPABASE_URL || !SUPABASE_ANON_KEY) return;
+  if (!window.supabase) {
+    console.error('[Supabase] SDK 未加载（window.supabase 缺失），检查 jsDelivr 脚本是否被拦截');
+    setSyncBadge('offline', '云端未连接');
+    return;
+  }
+  try {
+    sb = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY, { auth: { persistSession: false } });
+    sbReady = true;
+    setSyncBadge('online', '已连接云端');
+  } catch (e) {
+    console.error('[Supabase init]', e);
+    sbReady = false;
+    setSyncBadge('offline', '云端连接失败');
+  }
+}
+
+function setSyncBadge(state, text) {
+  const el = document.getElementById('syncBadge');
+  if (!el) return;
+  el.className = 'sync-badge ' + state;
+  el.textContent = text;
+}
+
+// 本地缓存读写（离线兜底 + 首屏快速渲染）
+function readLocal() {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    if (raw) return JSON.parse(raw);
+  } catch (e) {}
+  return null;
+}
+function writeLocal(data) {
+  try { localStorage.setItem(STORAGE_KEY, JSON.stringify(data)); } catch (e) {}
+}
+
+function seedData() {
+  // 空机构：首次打开为干净数据，真实老师/学生/班级/课程由用户提供后录入
+  return {
+    teachers: [],
+    students: [],
+    courses: [],
+    lessons: []
+  };
+}
+
+function normalize(d) {
+  if (!d || typeof d !== 'object') return seedData();
+  d.teachers = d.teachers || [];
+  d.students = d.students || [];
+  d.courses = d.courses || [];
+  d.lessons = d.lessons || [];
+  // 旧数据迁移：课次补 published 字段（缺省视为已发布，避免历史课次从首页消失）
+  d.lessons.forEach(l => { if (l.published === undefined) l.published = true; });
+  // 规整：同一班级只要已有任意已排课次，就移除残留的未排课草稿，避免课表同时间出现「已同步 + 未同步」两张卡片
+  const hasScheduled = new Set(d.lessons.filter(l => l.scheduled).map(l => l.courseId));
+  d.lessons = d.lessons.filter(l => !(hasScheduled.has(l.courseId) && !l.scheduled));
+  // 最后一道防线：剔除已被本机删除的 id（黑名单），防止任何来源的旧记录残留
+  d.teachers = purgeDeleted(d.teachers);
+  d.courses = purgeDeleted(d.courses);
+  d.lessons = purgeDeleted(d.lessons);
+  d.students = purgeDeleted(d.students);
+  return d;
+}
+
+function loadData() {
+  const local = normalize(readLocal());
+  return local;
+}
+
+// 保存：先写本地，再防抖上云；云端不可达时仅本地保存，不阻断操作
+function saveData(data) {
+  writeLocal(data);
+  if (!sbReady) return;
+  const json = JSON.stringify(data);
+  if (json === lastCloudJson) return;
+  dirtyThisSession = true; // 本会话用户产生了改动，云端空时允许把本次改动上云
+  setSyncBadge('syncing', '同步中…');
+  clearTimeout(cloudTimer);
+  cloudTimer = setTimeout(() => pushCloud(json), 600);
+}
+
+async function pushCloud(json) {
+  if (!sbReady) return;
+  try {
+    // 推之前先拉云端按记录合并，避免本机未先同步就整份覆盖掉其他老师的数据
+    let local = normalize(JSON.parse(json));
+    const { data: row, error } = await sb.from(CLOUD_TABLE).select('data').eq('id', CLOUD_ROW_ID).maybeSingle();
+    if (error) throw error;
+    if (row && row.data) {
+      const remote = normalize(row.data);
+      local = normalize({
+        teachers: mergeByIdLocalWins(purgeDeleted(local.teachers), purgeDeleted(remote.teachers)),
+        courses: mergeByIdLocalWins(purgeDeleted(local.courses), purgeDeleted(remote.courses)),
+        lessons: mergeByIdLocalWins(purgeDeleted(local.lessons), purgeDeleted(remote.lessons)),
+        students: mergeByIdLocalWins(purgeDeleted(local.students), purgeDeleted(remote.students))
+      });
+      // 合并结果若比待推数据多了云端记录，写回本地保持一致
+      writeLocal(local);
+    }
+    const payload = { id: CLOUD_ROW_ID, data: local, updated_at: new Date().toISOString() };
+    const { error: upErr } = await sb.from(CLOUD_TABLE).upsert(payload);
+    if (upErr) throw upErr;
+    lastCloudJson = JSON.stringify(local);
+    setSyncBadge('online', '已同步云端');
+  } catch (e) {
+    console.error('[Supabase push]', e);
+    setSyncBadge('offline', '云端同步失败（已存本机）');
+  }
+}
+
+// 按记录合并：把云端 remote 与本地 local 逐 id 合并。
+// 各集合（teachers/courses/lessons/students）以 id 为键。
+// push（本机保存后上云）：同 id 以本机 local 版本为准——本机刚保存的排课/编辑/
+// 考勤改动优先保留，不被云端旧版本反向覆盖；云端多出、本机没有的记录才并入。
+function mergeByIdLocalWins(localArr, remoteArr) {
+  const map = new Map();
+  (localArr || []).forEach(x => { if (x && x.id) map.set(x.id, x); });
+  (remoteArr || []).forEach(x => {
+    if (!x || !x.id) return;
+    if (!map.has(x.id)) map.set(x.id, x);
+  });
+  return Array.from(map.values());
+}
+
+// pull（打开/刷新时拉云端）：同 id 以云端 remote 版本为准——打开页面要拿最新云端，
+// 本机尚未同步的旧副本不遮挡云端新值；本机多出、云端没有的记录才并入。
+function mergeByIdRemoteWins(localArr, remoteArr) {
+  const map = new Map();
+  (remoteArr || []).forEach(x => { if (x && x.id) map.set(x.id, x); });
+  (localArr || []).forEach(x => {
+    if (!x || !x.id) return;
+    if (!map.has(x.id)) map.set(x.id, x);
+  });
+  return Array.from(map.values());
+}
+
+// 打开时从云端拉取最新；按记录合并进本地（不再整份覆盖），空云端不抹本地
+async function pullCloud() {
+  if (!sbReady) return;
+  try {
+    const { data: row, error } = await sb.from(CLOUD_TABLE).select('data,updated_at').eq('id', CLOUD_ROW_ID).maybeSingle();
+    if (error) throw error;
+    const local = normalize(readLocal());
+    const localCount = (local.teachers.length + local.lessons.length + local.students.length);
+    const remote = row && row.data ? normalize(row.data) : null;
+    const remoteCount = remote ? (remote.teachers.length + remote.lessons.length + remote.students.length) : 0;
+    // 云端整份为空（无记录或全空）：
+    // 防倒灌——只有本设备本次会话由用户亲手新建/改动过（dirtyThisSession）才把数据
+    // 推上云；打开页面仅读到的残留旧缓存（本次无改动）绝不回灌，且以云端(空)为准
+    // 覆盖本机残留，避免旧设备一打开就把已清空的云端污染、也避免旧卡片误导。
+    if (!remote || remoteCount === 0) {
+      if (localCount > 0 && dirtyThisSession) {
+        pushCloud(JSON.stringify(local));
+      } else if (localCount > 0) {
+        // 本机是未改动的残留旧缓存：以云端空为准，清空本机并回到空白登录层
+        const fresh = seedData();
+        data = fresh;
+        writeLocal(fresh);
+        lastCloudJson = JSON.stringify(fresh);
+        loggedIn = false; currentTeacherId = ''; saveLogin();
+        renderLogin();
+      }
+      return;
+    }
+    // 按记录合并：打开页面以云端最新为准，同 id 云端覆盖本机旧副本；
+    // 本机多出、云端没有的记录并入；已被本机删除的 id 一律跳过，不回灌
+    const merged = normalize({
+      teachers: mergeByIdRemoteWins(purgeDeleted(local.teachers), purgeDeleted(remote.teachers)),
+      courses: mergeByIdRemoteWins(purgeDeleted(local.courses), purgeDeleted(remote.courses)),
+      lessons: mergeByIdRemoteWins(purgeDeleted(local.lessons), purgeDeleted(remote.lessons)),
+      students: mergeByIdRemoteWins(purgeDeleted(local.students), purgeDeleted(remote.students))
+    });
+    const mergedJson = JSON.stringify(merged);
+    if (mergedJson === JSON.stringify(local)) return;
+    data = merged;
+    writeLocal(data);
+    lastCloudJson = mergedJson;
+    // 若当前登录老师在合并后数据里仍存在则保持，否则回到登录层
+    const still = data.teachers.find(t => t.id === currentTeacherId);
+    if (loggedIn && still) { render(); }
+    else if (loggedIn) { loggedIn = false; currentTeacherId = ''; enterLogin(); }
+    else { renderLogin(); }
+  } catch (e) {
+    console.error('[Supabase pull]', e);
+    setSyncBadge('offline', '云端读取失败（已用本机数据）');
+  }
+}
+
+// 导出 CSV（Excel 可直接打开，带 BOM 防中文乱码）
+function downloadCsv(filename, headers, rows) {
+  const esc = v => { const s = String(v ?? ''); return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s; };
+  const lines = [headers, ...rows].map(r => r.map(esc).join(',')).join('\n');
+  const blob = new Blob(['\ufeff' + lines], { type: 'text/csv;charset=utf-8' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = filename;
+  a.click();
+  URL.revokeObjectURL(a.href);
+}
+
+// 台账导出：选定班级的逐次课考勤 + 学生累计汇总
+// 签到页导出：当前老师全部课程考勤明细
+window.exportAttendanceCsv = function() {
+  const mine = data.lessons.filter(l => l.teacherId === currentTeacherId).sort((a, b) => a.date.localeCompare(b.date) || a.time.localeCompare(b.time));
+  const rows = [];
+  mine.forEach(l => {
+    lessonStudentIds(l).forEach(sid => {
+      const st = data.students.find(x => x.id === sid);
+      const att = l.attendance?.[sid];
+      const reason = att === 'leave' ? (l.leaveReason?.[sid] || '') : '';
+      rows.push([l.date, l.time, l.title, st?.name || sid, att === 'present' ? '上课' : att === 'leave' ? '请假' : '未点名', reason]);
+    });
+  });
+  downloadCsv('签到考勤明细.csv', ['日期', '时间', '课程', '学生', '考勤', '请假理由'], rows);
+};
+
+window.exportLedgerCsv = function(courseId) {
+  const course = data.courses.find(c => c.id === courseId);
+  if (!course) return toast('未找到班级');
+  const courseLessons = data.lessons.filter(l => (l.courseId === course.id || (l.kind === 'extra' && l.courseId === course.id)) && inLedgerRange(l.date)).sort((a, b) => a.date.localeCompare(b.date) || a.time.localeCompare(b.time));
+  const summary = {};
+  course.students.forEach(sid => { summary[sid] = { present: 0, leave: 0 }; });
+  const rows = [];
+  courseLessons.forEach(l => {
+    lessonStudentIds(l).forEach(sid => {
+      summary[sid] = summary[sid] || { present: 0, leave: 0 };
+      const st = data.students.find(x => x.id === sid);
+      const att = l.attendance?.[sid];
+      if (att === 'present') summary[sid].present++;
+      else if (att === 'leave') summary[sid].leave++;
+      const reason = att === 'leave' ? (l.leaveReason?.[sid] || '') : '';
+      rows.push([l.date, l.time, course.name, st?.name || sid, att === 'present' ? '上课' : att === 'leave' ? '请假' : '未点名', reason, `累计上课 ${summary[sid].present}`, `累计请假 ${summary[sid].leave}`]);
+    });
+  });
+  const rangeTag = ledgerRange === 'all' ? '全部' : ledgerRange === 'week' ? '本周' : ledgerRange === 'month' ? '本月' : ledgerRange === 'year' ? '本年' : `${ledgerStart || '起'}至${ledgerEnd || '止'}`;
+  const body = [];
+  body.push(['考勤台账（按班级 · ' + rangeTag + '）']);
+  body.push(['日期', '时间', '班级', '学生', '考勤', '请假理由', '累计上课', '累计请假']);
+  rows.forEach(r => body.push(r));
+  body.push([]);
+  // 空一行后附学生累计汇总
+  body.push(['学生累计汇总']);
+  body.push(['学生', '上课次数', '请假次数']);
+  course.students.forEach(sid => {
+    const st = data.students.find(x => x.id === sid);
+    const sm = summary[sid] || { present: 0, leave: 0 };
+    body.push([st?.name || sid, sm.present, sm.leave]);
+  });
+  downloadCsv(`${course.name}_考勤台账_${rangeTag}.csv`, body[1], body.slice(2));
+};
+
+// 按学生视角导出：该学生在时间范围内每节课明细 + 末尾累计汇总
+window.exportStudentLedgerCsv = function(studentId) {
+  const student = data.students.find(s => s.id === studentId);
+  if (!student) return toast('未找到学生');
+  const myLessons = data.lessons.filter(l => l.teacherId === currentTeacherId && inLedgerRange(l.date) && lessonStudentIds(l).includes(studentId))
+    .sort((a, b) => a.date.localeCompare(b.date) || a.time.localeCompare(b.time));
+  let present = 0, leave = 0;
+  const rows = [];
+  myLessons.forEach(l => {
+    const att = l.attendance?.[studentId];
+    if (att === 'present') present++;
+    else if (att === 'leave') leave++;
+    const reason = att === 'leave' ? (l.leaveReason?.[studentId] || '') : '';
+    const cname = l.kind === 'extra' ? (l.title || '额外课') : courseName(l.courseId);
+    rows.push([l.date, l.time, cname, att === 'present' ? '上课' : att === 'leave' ? '请假' : '未点名', reason]);
+  });
+  const rangeTag = ledgerRange === 'all' ? '全部' : ledgerRange === 'week' ? '本周' : ledgerRange === 'month' ? '本月' : ledgerRange === 'year' ? '本年' : `${ledgerStart || '起'}至${ledgerEnd || '止'}`;
+  const body = [];
+  body.push([`考勤台账（按学生 · ${student.name} · ${rangeTag}）`]);
+  body.push(['日期', '时间', '班级/课程', '考勤', '请假理由']);
+  rows.forEach(r => body.push(r));
+  body.push([]);
+  body.push(['学生累计汇总']);
+  body.push(['学生', '上课次数', '请假次数']);
+  body.push([student.name, present, leave]);
+  downloadCsv(`${student.name}_出勤记录_${rangeTag}.csv`, body[1], body.slice(2));
+};
+let data = loadData();
+let currentView = 'dashboard';
+let currentTeacherId = data.teachers[0]?.id || '';
+let weekOffset = 0;
+let scheduleView = 'week'; // week | month | year（我的课表视图切换）
+let monthCursor = new Date().toISOString().slice(0, 7); // YYYY-MM，月视图定位
+let yearCursor = new Date().getFullYear(); // 年视图定位
+// 通用视图状态：首页排课 / 签到点名 / 上课通知共用 week|month|year
+let pageView = 'week';
+let pageWeekOffset = 0;
+let pageMonthCursor = new Date().toISOString().slice(0, 7);
+let pageYearCursor = new Date().getFullYear();
+let detailTarget = null;
+let ledgerCourseId = null;
+let ledgerStudentId = ''; // 上课数据按学生筛选（空=全部学生）
+let ledgerMode = 'course'; // course=按班级看出勤 | student=按学生看出勤
+let ledgerRange = 'all'; // all | month | year | custom
+let ledgerStart = '';
+let ledgerEnd = '';
+// 登录状态：打开先选老师，未选前不进入工作台
+let loggedIn = false;
+const LOGIN_KEY = 'edu-demo-v3-current-teacher';
+
+// 按台账时间范围过滤课程课次
+function inLedgerRange(date) {
+  if (ledgerRange === 'all') return true;
+  const now = new Date();
+  if (ledgerRange === 'week') {
+    return isThisWeek(date);
+  }
+  if (ledgerRange === 'month') {
+    const ym = now.toISOString().slice(0, 7);
+    return date.startsWith(ym);
+  }
+  if (ledgerRange === 'year') {
+    const y = String(now.getFullYear());
+    return date.startsWith(y);
+  }
+  if (ledgerRange === 'custom') {
+    if (ledgerStart && date < ledgerStart) return false;
+    if (ledgerEnd && date > ledgerEnd) return false;
+    return true;
+  }
+  return true;
+}
+
+const $ = (selector) => document.querySelector(selector);
+const content = $('#content');
+const modal = $('#modal');
+
+function teacherName(id) { return data.teachers.find(t => t.id === id)?.name || '未分配'; }
+function studentName(id) { return data.students.find(s => s.id === id)?.name || '未知学生'; }
+function courseName(id) { return data.courses.find(c => c.id === id)?.name || '未命名课程'; }
+// 本人课次归属：本人授课 / 本人创建 / 本人班级下的课次（签到、通知、我的学生、删除统计共用）
+function isMineLesson(l, teacherId) {
+  const me = teacherId || currentTeacherId;
+  if (l.teacherId === me || l.creatorId === me) return true;
+  const course = data.courses.find(c => c.id === l.courseId);
+  return !!(course && course.teacherId === me);
+}
+// 新建学生对象（各录入入口共用，字段保持一致）
+function createStudent(name, extra = {}) {
+  return { id: 's' + Date.now() + Math.floor(Math.random() * 100000), name, parent: '', phone: '', remark: '', subject: '', attended: 0, ...extra };
+}
+// 考勤状态徽标（签到页与上课数据台账共用）
+function statusBadgeHtml(s) {
+  return s === 'present' ? '<span class="badge green">上课</span>' : s === 'leave' ? '<span class="badge orange">请假</span>' : '<span class="badge gray">未点名</span>';
+}
+// 取某节课实际参加的学生：额外课用 lesson.studentIds，其余用班级学生名单
+function lessonStudentIds(lesson) {
+  if (lesson.kind === 'extra' && Array.isArray(lesson.studentIds)) return lesson.studentIds;
+  return data.courses.find(c => c.id === lesson.courseId)?.students || [];
+}
+// 额外课无所属班级时的展示名
+function lessonTitle(l) { return l.title || (l.kind === 'extra' ? '额外课' : courseName(l.courseId)); }
+// 课次展示名：额外课优先用标题，否则用班级名
+function lessonDisplayName(l) {
+  if (l.kind === 'extra') return l.title || '额外课';
+  return courseName(l.courseId);
+}
+function lessonStatusBadge(status) {
+  const map = { scheduled: ['blue', '已排课'], completed: ['green', '已完成'], leave: ['orange', '请假'] };
+  const [cls, text] = map[status] || ['blue', status];
+  return `<span class="badge ${cls}">${text}</span>`;
+}
+function repeatText(repeat) { return repeat === 'weekly' ? '每周重复' : '单次'; }
+// 日期工具：本地时区 YYYY-MM-DD 加减天
+function addDays(dateStr, n) {
+  const d = new Date(dateStr + 'T00:00:00');
+  d.setDate(d.getDate() + n);
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+function sameDay(a, b) { return a === b; }
+// 班级排课规则摘要（用于我的班级列表展示）
+function courseRuleText(course) {
+  if (course.repeatMode === 'weekly') return `每周重复｜${course.startDate} 至 ${course.endDate || '—'}`;
+  if (course.repeatMode === 'count') return `按次｜共 ${course.totalSessions || '—'} 次｜自 ${course.startDate}`;
+  return `单次｜${course.startDate}`;
+}
+// 按班级规则铺开周期课次：weekly 按周铺到 endDate；count 铺 totalSessions 节
+// 返回新建课次数组（不写入，由调用方落库）。模板课次自身保留为首节。
+function generateRecurringLessons(course, template) {
+  const out = [];
+  if (course.repeatMode === 'weekly') {
+    let d = addDays(template.date, 7);
+    while (course.endDate && d <= course.endDate) {
+      out.push(makeRecurringLesson(course, template, d));
+      d = addDays(d, 7);
+    }
+  } else if (course.repeatMode === 'count') {
+    const n = course.totalSessions || 1;
+    for (let i = 1; i < n; i++) out.push(makeRecurringLesson(course, template, addDays(template.date, 7 * i)));
+  }
+  return out;
+}
+function makeRecurringLesson(course, template, date) {
+  return {
+    id: 'l' + Date.now() + Math.floor(Math.random() * 100000),
+    courseId: course.id, teacherId: course.teacherId, title: course.name,
+    date, time: template.time, room: template.room, status: 'scheduled',
+    repeat: 'weekly', attendance: {}, published: true, scheduled: true,
+    kind: 'recurring', parentLessonId: template.id
+  };
+}
+function toast(msg) {
+  const el = $('#toast');
+  el.textContent = msg;
+  el.classList.add('show');
+  clearTimeout(el._timer);
+  el._timer = setTimeout(() => el.classList.remove('show'), 2200);
+}
+function openModal(title, body) {
+  $('#modalTitle').textContent = title;
+  $('#modalBody').innerHTML = body;
+  modal.classList.add('show');
+  modal.setAttribute('aria-hidden', 'false');
+}
+function closeModal() { modal.classList.remove('show'); modal.setAttribute('aria-hidden', 'true'); }
+$('#modal').addEventListener('click', (e) => { if (e.target.dataset.close !== undefined) closeModal(); });
+
+function renderNav() {
+  $('#roleEyebrow').textContent = '老师工作台';
+  renderTeacherSelect();
+  const labels = { dashboard: '首页排课', myClasses: '我的班级', mySchedule: '我的课表', myStudents: '我的学生', attendance: '签到点名', notifications: '上课通知', data: '上课数据' };
+  $('#nav').innerHTML = VIEWS.map(view => {
+    return `<button class="${view === currentView ? 'active' : ''}" data-view="${view}">${labels[view]}</button>`;
+  }).join('');
+  document.querySelectorAll('[data-view]').forEach(btn => btn.addEventListener('click', () => { currentView = btn.dataset.view; detailTarget = null; render(); }));
+}
+
+function render() {
+  if (!loggedIn) return;
+  renderNav();
+  const titles = { dashboard: '首页排课', myClasses: '我的班级', mySchedule: '我的课表', myStudents: '我的学生', attendance: '签到点名', notifications: '上课通知', data: '上课数据' };
+  $('#pageTitle').textContent = titles[currentView];
+  // 我的班级已在卡片内提供「＋新建班级」，顶部不再重复显示新建按钮
+  const primaryLabels = { dashboard: '', myClasses: '', mySchedule: '', myStudents: '', attendance: '签到点名', notifications: '', data: '' };
+  $('#primaryAction').textContent = primaryLabels[currentView] || '';
+  $('#primaryAction').style.display = primaryLabels[currentView] ? 'inline-flex' : 'none';
+  const views = { dashboard, myClasses, mySchedule, myStudents, attendance, notifications, data: lessonData };
+  views[currentView]();
+}
+
+function weekDates(offset) {
+  const now = new Date();
+  const monday = new Date(now);
+  monday.setDate(now.getDate() - ((now.getDay() + 6) % 7) + offset * 7);
+  return Array.from({ length: 7 }, (_, i) => {
+    const d = new Date(monday);
+    d.setDate(monday.getDate() + i);
+    const y = d.getFullYear();
+    const m = String(d.getMonth() + 1).padStart(2, '0');
+    const day = String(d.getDate()).padStart(2, '0');
+    return `${y}-${m}-${day}`;
+  });
+}
+// 本地时区本周（周一至周日）日期集合，供"只显示本周"过滤使用
+function thisWeekSet() {
+  return new Set(weekDates(0));
+}
+function isThisWeek(dateStr) {
+  return thisWeekSet().has(dateStr);
+}
+function weekLabel(offset) {
+  const dates = weekDates(offset);
+  if (offset === 0) return `本周（${dates[0]} 至 ${dates[6]}）`;
+  if (offset === 1) return `下周（${dates[0]} 至 ${dates[6]}）`;
+  if (offset === -1) return `上一周（${dates[0]} 至 ${dates[6]}）`;
+  return offset > 0 ? `第 ${offset + 1} 周（${dates[0]} 至 ${dates[6]}）` : `往前第 ${-offset} 周（${dates[0]} 至 ${dates[6]}）`;
+}
+
+// 固定 5 个上课节次（节次 × 星期网格左侧列）
+const PERIOD_SLOTS = [
+  { no: '第1节', start: '08:00', end: '10:00' },
+  { no: '第2节', start: '10:10', end: '12:10' },
+  { no: '第3节', start: '14:30', end: '16:30' },
+  { no: '第4节', start: '16:40', end: '18:40' },
+  { no: '第5节', start: '19:30', end: '21:30' },
+];
+// 按课程取一个稳定的色块（同课程同色）
+const BLOCK_COLORS = ['#2563eb', '#16a34a', '#9333ea', '#ea580c', '#0891b2', '#db2777', '#65a30d', '#4f46e5'];
+function blockColor(courseId) {
+  let h = 0;
+  const s = String(courseId || 'x');
+  for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) >>> 0;
+  return BLOCK_COLORS[h % BLOCK_COLORS.length];
+}
+// 课次开始时间落在哪个固定节次（按开始时刻归属；跨节次取开始节）
+function periodIndexOf(timeStr) {
+  if (!timeStr) return -1;
+  const start = timeStr.split('-')[0] || '';
+  for (let i = 0; i < PERIOD_SLOTS.length; i++) {
+    if (start >= PERIOD_SLOTS[i].start && start < PERIOD_SLOTS[i].end) return i;
+  }
+  // 不在固定节次内：按开始时间就近归入最近节次，找不到则放最后一节
+  let best = -1, bestGap = Infinity;
+  PERIOD_SLOTS.forEach((p, i) => {
+    const gap = Math.abs(start.replace(':', '') - p.start.replace(':', ''));
+    if (gap < bestGap) { bestGap = gap; best = i; }
+  });
+  return best;
+}
+
+// 星期 × 课程 网格（周视图）。lessons 为该周已过滤课次；showSync 为 true 时每块带同步按钮
+// 不再固定节次列，按天纵向堆叠当天课程，块内自带起止时间。
+function renderPeriodGrid(dates, lessons, showSync) {
+  const today = new Date().toISOString().slice(0, 10);
+  const dayNames = ['周一', '周二', '周三', '周四', '周五', '周六', '周日'];
+  const head = dates.map((date, i) => {
+    const isToday = date === today;
+    return `<div class="pg-head ${isToday ? 'today' : ''}"><div class="pg-dow">${dayNames[i]}</div><div class="pg-date">${date}</div></div>`;
+  }).join('');
+  const cells = dates.map(date => {
+    const dayLessons = lessons.filter(l => l.date === date)
+      .sort((a, b) => a.time.localeCompare(b.time));
+    if (!dayLessons.length) return `<div class="pg-cell empty">空闲</div>`;
+    return `<div class="pg-cell">${dayLessons.map(l => periodBlock(l, showSync)).join('')}</div>`;
+  }).join('');
+  return `<div class="grid-wrap"><div class="period-grid">${head}${cells}</div></div>`;
+}
+function periodBlock(l, showSync) {
+  const color = blockColor(l.courseId || l.id);
+  const name = lessonDisplayName(l);
+  const syncBtn = showSync
+    ? (l.published
+      ? `<button title="已同步，点击取消同步" onclick="event.stopPropagation();unsyncLesson('${l.id}')">已同步</button>`
+      : `<button title="点同步到排课首页" onclick="event.stopPropagation();publishLesson('${l.id}')">未同步</button>`)
+    : '';
+  // 首页（showSync=false）第三行显示「老师｜教室」；我的课表（showSync=true）第三行只显同步按钮+教室，不显老师
+  const teacherPart = showSync ? '' : teacherName(l.teacherId);
+  const subLine = `<div class="pb-sub">${syncBtn ? `<span class="pb-sync">${syncBtn}</span>` : ''}${teacherPart ? `<span class="pb-teacher">${teacherPart}${l.room ? '｜' + l.room : ''}</span>` : `<span class="pb-room">${l.room || ''}</span>`}</div>`;
+  return `<div class="pg-block" style="background:${color}">
+    <div class="pb-time">${l.time}</div>
+    <div class="pb-name">${name}</div>
+    ${subLine}
+  </div>`;
+}
+
+// 通用视图：周/月/年切换与翻页，供首页排课、签到点名、上课通知复用
+function pageViewTabs() {
+  return `<div class="view-tabs">
+    <button class="small-btn ${pageView === 'week' ? 'active' : ''}" onclick="setPageView('week')">周视图</button>
+    <button class="small-btn ${pageView === 'month' ? 'active' : ''}" onclick="setPageView('month')">月视图</button>
+    <button class="small-btn ${pageView === 'year' ? 'active' : ''}" onclick="setPageView('year')">年视图</button>
+  </div>`;
+}
+function pageNav() {
+  if (pageView === 'week') {
+    return `<button class="small-btn" onclick="pageShiftWeek(-1)">上一周</button>${pageWeekOffset !== 0 ? '<button class="small-btn" onclick="pageBackThisWeek()">回到本周</button>' : ''}<button class="small-btn" onclick="pageShiftWeek(1)">下周课表</button>`;
+  }
+  if (pageView === 'month') {
+    return `<button class="small-btn" onclick="pageShiftMonth(-1)">上月</button><button class="small-btn" onclick="pageShiftMonth(1)">下月</button>`;
+  }
+  return `<button class="small-btn" onclick="pageShiftYear(-1)">上一年</button><button class="small-btn" onclick="pageShiftYear(1)">下一年</button>`;
+}
+function pageTitle() {
+  if (pageView === 'week') return weekLabel(pageWeekOffset);
+  if (pageView === 'month') return `${pageMonthCursor}（${pageMonthCursor.slice(0, 4)}年${Number(pageMonthCursor.slice(5))}月）`;
+  return `${pageYearCursor} 年`;
+}
+// 当前视图覆盖的日期集合：周=7天，月=当月，年=全年
+function pageDateSet() {
+  const set = new Set();
+  if (pageView === 'week') {
+    weekDates(pageWeekOffset).forEach(d => set.add(d));
+  } else if (pageView === 'month') {
+    const [y, m] = pageMonthCursor.split('-').map(Number);
+    const days = new Date(y, m, 0).getDate();
+    for (let d = 1; d <= days; d++) set.add(`${y}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`);
+  } else {
+    for (let m = 1; m <= 12; m++) {
+      const days = new Date(pageYearCursor, m, 0).getDate();
+      for (let d = 1; d <= days; d++) set.add(`${pageYearCursor}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`);
+    }
+  }
+  return set;
+}
+window.setPageView = function(v) { pageView = v; render(); };
+window.pageShiftWeek = function(delta) { pageWeekOffset += delta; render(); };
+window.pageBackThisWeek = function() { pageWeekOffset = 0; render(); };
+window.pageShiftMonth = function(delta) {
+  let [y, m] = pageMonthCursor.split('-').map(Number);
+  const d = new Date(y, m - 1 + delta, 1);
+  pageMonthCursor = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+  render();
+};
+window.pageShiftYear = function(delta) { pageYearCursor += delta; render(); };
+// 通用月视图网格（传入课次数组，按日期落格）
+// 月格单节课次块：三行排版（时间 / 班名 / 老师｜教室）。showTeacher=false 时第三行只显教室、不显示老师
+function monthLessonBlock(l, showTeacher) {
+  const sub = showTeacher
+    ? `${teacherName(l.teacherId)}${l.room ? '｜' + l.room : ''}`
+    : (l.room || '');
+  return `<div class="m-lesson">
+    <div class="ml-time">${l.time}</div>
+    <div class="ml-name">${lessonDisplayName(l)}</div>
+    ${sub ? `<div class="ml-sub">${sub}</div>` : ''}
+  </div>`;
+}
+function renderPageMonthView(lessons) {
+  const [y, m] = pageMonthCursor.split('-').map(Number);
+  const first = new Date(y, m - 1, 1);
+  const startDow = (first.getDay() + 6) % 7;
+  const daysInMonth = new Date(y, m, 0).getDate();
+  const cells = [];
+  for (let i = 0; i < startDow; i++) cells.push(null);
+  for (let d = 1; d <= daysInMonth; d++) cells.push(`${y}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`);
+  while (cells.length % 7 !== 0) cells.push(null);
+  const today = new Date().toISOString().slice(0, 10);
+  const head = ['周一', '周二', '周三', '周四', '周五', '周六', '周日'].map(n => `<div class="m-head">${n}</div>`).join('');
+  const grid = cells.map(date => {
+    if (!date) return '<div class="m-cell empty"></div>';
+    const dayLessons = lessons.filter(l => l.date === date).sort((a, b) => a.time.localeCompare(b.time));
+    const isToday = date === today;
+    return `<div class="m-cell ${isToday ? 'today' : ''}"><div class="m-date">${Number(date.slice(8))}</div>${dayLessons.map(l => monthLessonBlock(l, true)).join('') || ''}</div>`;
+  }).join('');
+  const total = lessons.filter(l => l.date.startsWith(pageMonthCursor)).length;
+  return `<div class="badge blue" style="margin-bottom:10px">本月共 ${total} 节课</div><div class="month-grid">${head}${grid}</div>`;
+}
+// 通用年视图（传入课次数组，12 个月卡片汇总）
+// 年视图单节紧凑条目：MM-DD 周几 · 时间 班名（showTeacher 时末尾补老师）
+function yearRow(l, showTeacher) {
+  const mmdd = l.date.slice(5);
+  const dow = weekdayLabel(l.date);
+  const teacher = showTeacher ? ` <span class="stat-note">${teacherName(l.teacherId)}</span>` : '';
+  return `<div class="year-row"><span class="yr-when">${mmdd} ${dow}</span><span class="yr-time">${l.time}</span><span class="yr-name">${lessonDisplayName(l)}</span>${teacher}</div>`;
+}
+function renderPageYearView(lessons) {
+  const yearLessons = lessons.filter(l => l.date.startsWith(String(pageYearCursor)));
+  const months = [];
+  for (let m = 1; m <= 12; m++) {
+    const prefix = `${pageYearCursor}-${String(m).padStart(2, '0')}`;
+    const list = yearLessons.filter(l => l.date.startsWith(prefix)).sort((a, b) => a.date.localeCompare(b.date) || a.time.localeCompare(b.time));
+    months.push({ m, list });
+  }
+  const total = yearLessons.length;
+  const cards = months.map(({ m, list }) => {
+    const rows = list.slice(0, 6).map(l => yearRow(l, true)).join('');
+    const more = list.length > 6 ? `<div class="stat-note">…共 ${list.length} 节，其余略</div>` : '';
+    return `<div class="year-card"><div class="year-card-head"><strong>${m} 月</strong><span class="badge blue">${list.length} 节</span></div>${rows || '<div class="empty small">本月无课</div>'}${more}</div>`;
+  }).join('');
+  return `<div class="badge blue" style="margin-bottom:10px">${pageYearCursor} 年共 ${total} 节课</div><div class="year-grid">${cards}</div>`;
+}
+function dashboard() {
+  if (detailTarget === 'teachers') return teacherDirectory();
+  if (detailTarget === 'students') return studentDirectory();
+  const dayNames = ['周一', '周二', '周三', '周四', '周五', '周六', '周日'];
+  // 排课首页只展示已同步（发布）到首页的课次，草稿在我的课表/我的班级里编辑
+  const published = data.lessons.filter(l => l.published);
+  const inRange = pageDateSet();
+  const rangeLessons = published.filter(l => inRange.has(l.date)).sort((a, b) => a.date.localeCompare(b.date) || a.time.localeCompare(b.time));
+  let body = '';
+  if (pageView === 'week') {
+    const dates = weekDates(pageWeekOffset);
+    body = renderPeriodGrid(dates, rangeLessons, false);
+  } else if (pageView === 'month') {
+    body = renderPageMonthView(rangeLessons);
+  } else {
+    body = renderPageYearView(rangeLessons);
+  }
+  content.innerHTML = `
+    <div class="grid grid-2">
+      <button class="card stat-card" onclick="openDetail('teachers')">
+        <div class="stat-label">在册老师</div><div class="stat-value">${data.teachers.length}</div><div class="stat-note">点击查看老师信息与联系方式</div>
+      </button>
+      <button class="card stat-card" onclick="openDetail('students')">
+        <div class="stat-label">在读学生</div><div class="stat-value">${data.students.length}</div><div class="stat-note">点击查看学生、家长与备注</div>
+      </button>
+    </div>
+    <div class="card">
+      <div class="section-head"><h2>${pageTitle()}</h2><div class="mini-actions">${pageViewTabs()}${pageNav()}</div></div>
+      ${body}
+    </div>
+    ${studentWeekPanel(pageView === 'week' ? weekDates(pageWeekOffset) : [...inRange], null)}`;
+  bindStudentWeekFilter('stuWeekSearchAll');
+}
+
+// 本周学生上课情况模块：列出本周已排课次里的每个学生，显示姓名/周几/几点/科目；可滚动、可按姓名筛选
+// scopeTeacherId 为 null 表示首页看全部老师；传当前老师 id 表示我的课表只看本人学生
+function studentWeekPanel(dates, scopeTeacherId) {
+  const lessons = data.lessons
+    .filter(l => dates.includes(l.date) && l.scheduled && (!scopeTeacherId || l.teacherId === scopeTeacherId))
+    .sort((a, b) => a.date.localeCompare(b.date) || a.time.localeCompare(b.time));
+  const rows = [];
+  lessons.forEach(l => {
+    const course = data.courses.find(c => c.id === l.courseId);
+    const courseNameText = lessonDisplayName(l);
+    lessonStudentIds(l).forEach(sid => {
+      const st = data.students.find(x => x.id === sid);
+      // 班级名取课程（班级）名称；学生本人填写的科目不再作为此列展示
+      const subject = courseNameText;
+      rows.push({ sid, name: st?.name || sid, date: l.date, time: l.time, weekday: weekdayLabel(l.date), subject, course: courseNameText, teacher: teacherName(l.teacherId) });
+    });
+  });
+  // 按学生分组：同一学生本周多节课合并显示；同学同班同时段的重复节合并为「每周X」
+  const byStudent = {};
+  rows.forEach(r => { (byStudent[r.sid] = byStudent[r.sid] || []).push(r); });
+  const listHtml = Object.keys(byStudent).map(sid => {
+    const items = byStudent[sid].sort((a, b) => a.date.localeCompare(b.date) || a.time.localeCompare(b.time));
+    const name = items[0].name;
+    // 按 科目+班级+时段 合并：同一组合出现多次（周期重复）→ 每周X，单次 → 周X
+    const groups = {};
+    items.forEach(r => {
+      const key = `${r.subject}｜${r.course}｜${r.time}`;
+      (groups[key] = groups[key] || []).push(r);
+    });
+    const segs = Object.values(groups).map(g => {
+      const first = g[0];
+      const repeat = g.length > 1 ? '每周' : '';
+      return { subject: first.subject, weekday: repeat + first.weekday, time: first.time, course: first.course };
+    });
+    const subjectCell = [...new Set(segs.map(s => s.course))].join('、');
+    const weekdayCell = segs.map(s => s.weekday).join('；');
+    const timeCell = segs.map(s => s.time).join('；');
+    return `<div class="stu-week-row" data-name="${name}"><span class="sw-name">${name}</span><span class="sw-subject">${subjectCell}</span><span class="sw-weekday">${weekdayCell}</span><span class="sw-time">${timeCell}</span></div>`;
+  }).join('');
+  const panelId = scopeTeacherId ? 'stuWeekSearchMine' : 'stuWeekSearchAll';
+  return `<div class="card stu-week-panel">
+    <div class="section-head"><h3>本周学生上课情况</h3><span class="badge blue">${Object.keys(byStudent).length} 名学生</span></div>
+    <div class="stu-week-toolbar"><input type="search" id="${panelId}" placeholder="输入学生姓名筛选" /></div>
+    <div class="stu-week-head"><span>姓名</span><span>班级</span><span>星期</span><span>时间</span></div>
+    <div class="stu-week-list">${listHtml || '<div class="empty small">本周暂无已排课学生</div>'}</div>
+  </div>`;
+}
+
+window.bindStudentWeekFilter = function(inputId) {
+  const input = document.getElementById(inputId);
+  if (!input) return;
+  input.addEventListener('input', () => {
+    const kw = input.value.trim().toLowerCase();
+    document.querySelectorAll('.stu-week-row').forEach(row => {
+      const name = (row.dataset.name || '').toLowerCase();
+      row.style.display = (!kw || name.includes(kw)) ? '' : 'none';
+    });
+  });
+};
+window.openDetail = function(kind) { detailTarget = kind; render(); };
+window.switchWeek = function(delta) { weekOffset = weekOffset + delta; render(); };
+window.backThisWeek = function() { weekOffset = 0; render(); };
+function teacherDirectory() {
+  content.innerHTML = `<div class="card"><div class="section-head"><h2>在册老师</h2><div class="mini-actions"><button class="primary" onclick="openAddTeacher()">新增老师</button><button class="small-btn" onclick="openDetail(null)">返回概览</button></div></div><div class="table-wrap"><table><thead><tr><th>老师</th><th>电话</th><th>任课班级</th><th>操作</th></tr></thead><tbody>${data.teachers.map(t => {
+    const courses = data.courses.filter(c => c.teacherId === t.id);
+    return `<tr><td><strong>${t.name}</strong></td><td>${t.phone}</td><td>${courses.map(c => c.name).join('、') || '暂无班级'}</td><td><div class="mini-actions"><button class="small-btn" onclick="editTeacher('${t.id}')">编辑</button></div></td></tr>`;
+  }).join('')}</tbody></table></div></div>`;
+}
+function studentDirectory() {
+  content.innerHTML = `<div class="card"><div class="section-head"><h2>在读学生</h2><div class="mini-actions"><button class="primary" onclick="openAddStudent()">新增学生</button><button class="small-btn" onclick="openDetail(null)">返回概览</button></div></div><div class="table-wrap"><table><thead><tr><th>学生</th><th>家长</th><th>电话</th><th>备注（学生特点 / 学习情况）</th></tr></thead><tbody>${data.students.map(s => `<tr><td><strong>${s.name}</strong></td><td>${s.parent}</td><td>${s.phone}</td><td><input class="remark-input" value="${s.remark || ''}" placeholder="如：基础薄弱、需多练计算" onchange="setStudentRemark('${s.id}',this.value)" /></td></tr>`).join('')}</tbody></table></div></div>`;
+}
+window.setStudentRemark = function(id, val) {
+  const s = data.students.find(x => x.id === id);
+  if (!s) return;
+  s.remark = val.trim();
+  saveData(data); toast('备注已保存');
+};
+
+function notifications() {
+  // 按每位老师的课表时间自动生成上课通知，不再手动新建；分今天上课 / 未上课 / 已上课三块
+  // 顶部周/月/年视图切换，三块都只列当前视图范围内的课次
+  const now = new Date();
+  const today = now.toISOString().slice(0, 10);
+  const nowHM = now.toTimeString().slice(0, 5);
+  const inRange = pageDateSet();
+  // 只显示当前登录老师本人的课程：本人授课 / 本人创建 / 本人班级下的课次，不显示其它老师的通知
+  const items = data.lessons.filter(l => inRange.has(l.date) && isMineLesson(l)).slice().sort((a, b) => (a.date + a.time).localeCompare(b.date + b.time));
+  const rows = items.map(l => {
+    const teacher = data.teachers.find(t => t.id === l.teacherId);
+    const studentNames = lessonStudentIds(l).map(studentName).join('、') || '未分配';
+    const endHM = l.time.split('-')[1];
+    const isToday = l.date === today;
+    const isPast = l.date < today || (isToday && endHM < nowHM);
+    const state = isPast ? '已上课' : isToday ? '今天上课' : '未上课';
+    return { lesson: l, teacher, studentNames, state };
+  });
+  const todayList = rows.filter(r => r.state === '今天上课');
+  const upcomingList = rows.filter(r => r.state === '未上课');
+  const pastList = rows.filter(r => r.state === '已上课');
+  const renderItem = r => {
+    const badge = r.state === '今天上课' ? '<span class="badge green">今天上课</span>' : r.state === '未上课' ? '<span class="badge blue">未上课</span>' : '<span class="badge gray">已上课</span>';
+    return `<div class="timeline-item"><div class="section-head"><strong>${r.lesson.title}</strong>${badge}</div><div class="lesson-meta">${r.lesson.date} ${weekdayLabel(r.lesson.date)} ${r.lesson.time}｜${r.lesson.room || '未填教室'}<br>学生：${r.studentNames}</div></div>`;
+  };
+  content.innerHTML = `<div class="card">
+    <div class="section-head"><span class="badge purple">按每位老师的课表时间自动生成，无需手动新建</span><div class="mini-actions">${pageViewTabs()}${pageNav()}</div></div>
+    <div class="section-head" style="margin-top:8px"><h3>${pageTitle()}</h3></div>
+    <div class="section-head" style="margin-top:8px"><h3>今天上课（${todayList.length}）</h3></div>
+    <div class="timeline">${todayList.map(renderItem).join('') || '<div class="empty">今天暂无课程</div>'}</div>
+    <div class="section-head" style="margin-top:20px"><h3>未上课（${upcomingList.length}）</h3><span class="stat-note" style="color:#e0564a">只显示当前视图范围内的未上课</span></div>
+    <div class="timeline">${upcomingList.map(renderItem).join('') || '<div class="empty">暂无待上课程</div>'}</div>
+    <div class="section-head" style="margin-top:20px"><h3>已上课（${pastList.length}）</h3></div>
+    <div class="timeline">${pastList.map(renderItem).join('') || '<div class="empty">暂无已上课程</div>'}</div>
+  </div>`;
+}
+
+// 日期转周几（本地时区解析，避免 UTC 偏移导致星期错位）
+function weekdayLabel(dateStr) {
+  const d = new Date((dateStr || '') + 'T00:00:00');
+  return ['周日', '周一', '周二', '周三', '周四', '周五', '周六'][d.getDay()] || '';
+}
+// 班级课程时间：周期班只显示每周固定时段一行；额外课逐节列出
+function classScheduleHtml(course, lessons) {
+  const template = lessons.find(l => l.kind === 'template' || (!l.kind));
+  const extras = lessons.filter(l => l.kind === 'extra');
+  const lines = [];
+  if (template) {
+    if (course.repeatMode === 'weekly') lines.push(`${weekdayLabel(template.date)}起每周 ${template.time}`);
+    else if (course.repeatMode === 'count') lines.push(`${weekdayLabel(template.date)}起每周 ${template.time}`);
+    else lines.push(`${weekdayLabel(template.date)} ${template.time}`);
+  }
+  extras.forEach(l => lines.push(`额外课 ${weekdayLabel(l.date)} ${l.time}`));
+  if (!lines.length) return '<span class="stat-note">未排课</span>';
+  return lines.join('<br>');
+}
+// 我的班级：班级信息管理（新建/编辑/删除班级，按已排课/未排课分组，可直接排课）
+// 卡片默认折叠，点标题行展开课次安排 / 加时课；操作按钮：编辑、排课、删除、加一节课
+const classCollapsed = {}; // 折叠状态：courseId -> true 折叠
+window.toggleClassCard = function(cid) {
+  // 默认折叠(undefined/true)；展开记为 false。点一下：折叠→展开(false)，展开→折叠(true)
+  classCollapsed[cid] = (classCollapsed[cid] === false) ? true : false;
+  render();
+};
+function myClasses() {
+  const mine = data.courses.filter(c => c.teacherId === currentTeacherId);
+  let html = `<div class="card"><div class="section-head"><div class="mini-actions"><button class="ghost" onclick="openImportModal()">⬆ 导入 Excel 建班</button><button class="primary" onclick="openClassForm()">＋ 新建班级</button></div></div>`;
+  if (!mine.length) {
+    html += '<div class="empty">当前老师还没有班级，点上方「＋ 新建班级」建立班级信息。</div>';
+    html += `</div>`;
+    content.innerHTML = html;
+    return;
+  }
+  const lessonsOf = c => data.lessons.filter(l => l.courseId === c.id).sort((a, b) => a.date.localeCompare(b.date) || a.time.localeCompare(b.time));
+  const sortKey = c => {
+    const first = lessonsOf(c)[0];
+    return first ? `${first.date} ${first.time}` : '9999-12-31 23:59';
+  };
+  const byTime = (a, b) => sortKey(a).localeCompare(sortKey(b));
+  const unscheduled = mine.filter(c => lessonsOf(c).every(l => !l.scheduled)).sort(byTime);
+  const scheduled = mine.filter(c => lessonsOf(c).some(l => l.scheduled)).sort(byTime);
+
+  // 单张班级卡片：标题行（勾选方块 + 班名 + 老师科目 + 学生名单 + 展开箭头），展开后分「课次安排」「加时课」
+  const renderCard = (c, idx) => {
+    const lessons = lessonsOf(c);
+    const stuNames = c.students.map(studentName).join('、') || '未分配';
+    const scheduledLesson = lessons.find(l => l.scheduled);
+    // 默认折叠：只有用户点过展开（classCollapsed[c.id] === false）才展开
+    const expanded = classCollapsed[c.id] === false;
+    const chevron = expanded ? '▾' : '▸';
+
+    // 课次安排：周期/常规课（template 或已排定的单次课；recurring 是周期铺开的后续节）
+    const template = lessons.find(l => l.kind === 'template' || (!l.kind && l.scheduled));
+    const recurring = lessons.filter(l => l.kind === 'recurring');
+    const standalone = lessons.filter(l => l.scheduled && l.kind !== 'extra' && l.kind !== 'recurring' && l.kind !== 'template');
+    const draft = lessons.find(l => l.kind === 'template' && !l.scheduled); // 未排课草稿
+    // 加时课：额外课（extra）
+    const extras = lessons.filter(l => l.kind === 'extra');
+
+    // 班级上课规则摘要：起止日期 + 周几 + 具体时间（折叠标题与课次行共用）
+    const ruleBase = template || recurring[0] || standalone[0] || draft;
+    const ruleText = (() => {
+      if (!ruleBase) return '';
+      const dow = weekdayLabel(ruleBase.date);
+      const t = ruleBase.time;
+      const seg = s => `<span class="rule-seg">${s}</span>`;
+      if (c.repeatMode === 'weekly') return `${seg((c.startDate || ruleBase.date) + ' 至 ' + (c.endDate || '—'))}${seg('每周' + dow)}${seg(t)}`;
+      if (c.repeatMode === 'count') return `${seg((c.startDate || ruleBase.date) + ' 起 每周' + dow)}${seg(t)}${seg('共 ' + (c.totalSessions || '—') + ' 次')}`;
+      return `${seg(ruleBase.date)}${seg(dow)}${seg(t)}`;
+    })();
+
+    // 班级级行内按钮：编辑 → 加课 → 排课/取消排课（顺序固定，尺寸与删除一致）
+    const editBtn = `<button class="row-del edit" title="编辑班级信息" onclick="event.stopPropagation();openClassForm('${c.id}')">编辑</button>`;
+    const extraBtn = `<button class="row-del success" title="为本班加一节额外课" onclick="event.stopPropagation();openExtraLesson('${c.id}')">加课</button>`;
+    const scheduleBtn = scheduledLesson
+      ? `<button class="row-del danger" title="已排课，点击取消排课" onclick="event.stopPropagation();cancelSchedule('${scheduledLesson.id}')">取消排课</button>`
+      : `<button class="row-del success" title="点击排课，同步到我的课表和签到点名" onclick="event.stopPropagation();openScheduleLesson('${c.id}')">排课</button>`;
+
+    // 常规课次行右侧「删除」= 删除整个班级（连带全部课次，保留学生档案）；加课行右侧「删除」= 只删这一节加课
+    const delClassBtn = `<button class="row-del danger" title="删除整个班级（含全部课次，保留学生档案）" onclick="event.stopPropagation();deleteClass('${c.id}')">删除</button>`;
+    const delExtraBtn = (lid) => `<button class="row-del" title="删除这一节加课" onclick="event.stopPropagation();deleteLessonRow('${lid}')">删除</button>`;
+    // 班级级按钮组（挂在第一条常规课次行右侧）：编辑、加课、排课/取消排课
+    const classBtnGroup = `${editBtn}${extraBtn}${scheduleBtn}`;
+    let regularRows = '';
+    if (!scheduledLesson && draft) {
+      regularRows = `
+        <div class="lesson-line regular">
+          <span class="lesson-when">${ruleText}</span>
+          <span class="lesson-tag" style="background:#eef2ff;color:#2563eb">待排课</span>
+          <span class="lesson-room">${draft.room || '未填'}</span>
+          <span class="lesson-actions">${classBtnGroup}${delClassBtn}</span>
+        </div>`;
+    } else if (c.repeatMode === 'weekly' || c.repeatMode === 'count') {
+      const base = ruleBase;
+      if (base) {
+        regularRows = `
+          <div class="lesson-line regular">
+            <span class="lesson-when">${ruleText}</span>
+            <span class="lesson-room">${base.room || '未填'}</span>
+            <span class="lesson-actions">${classBtnGroup}${delClassBtn}</span>
+          </div>`;
+      }
+    } else {
+      // 单次班（once）：排课落定后首节为 kind=template 且 scheduled=true，需与 standalone 一并显示，
+      // 否则课次安排区会因 standalone 排除 template 而空白。
+      const onceRows = standalone.concat(lessons.filter(l => l.scheduled && l.kind === 'template' && !standalone.includes(l)));
+      regularRows = onceRows.map((l, idx) => `
+        <div class="lesson-line regular">
+          <span class="lesson-when">${weekdayLabel(l.date)} ${l.date} ${l.time}</span>
+          <span class="lesson-room">${l.room || '未填'}</span>
+          <span class="lesson-actions">${idx === 0 ? classBtnGroup : ''}${delClassBtn}</span>
+        </div>`).join('');
+    }
+    if (!regularRows) regularRows = '<div class="empty small">暂无常规课次，可点「加课」添加。</div>';
+
+    const extraRows = extras.map(l => {
+      // 加时课行：编辑(改这节/整组)、加课(本班再加一节)、取消排课(整组退出课表与点名)、删除(整组删)
+      const exEdit = `<button class="row-del edit" title="编辑这节加课" onclick="event.stopPropagation();editExtraLesson('${l.id}')">编辑</button>`;
+      const exAdd = `<button class="row-del success" title="为本班再加一节额外课" onclick="event.stopPropagation();openExtraLesson('${c.id}')">加课</button>`;
+      const exCancel = `<button class="row-del danger" title="取消排课：整组加课退出课表与签到点名（保留记录）" onclick="event.stopPropagation();cancelExtraGroup('${l.id}')">取消排课</button>`;
+      return `
+      <div class="lesson-line extra">
+        <span class="lesson-dot extra"></span>
+        <span class="lesson-when">${weekdayLabel(l.date)} ${l.date} ${l.time}</span>
+        <span class="lesson-tag">加课</span>
+        <span class="lesson-room">${l.room || '未填'}</span>
+        <span class="lesson-actions">${exEdit}${exAdd}${exCancel}${delExtraBtn(l.id)}</span>
+      </div>`;
+    }).join('');
+
+    return `
+    <div class="class-card ${expanded ? 'open' : ''}">
+      <div class="class-head" onclick="toggleClassCard('${c.id}')">
+        <span class="class-check" title="班级序号">${idx + 1}</span>
+        <div class="class-head-main">
+          <div class="class-title-row"><strong class="class-name">${c.name}</strong></div>
+          <div class="class-students">${stuNames}</div>
+          ${ruleText ? `<div class="class-rule">${ruleText}</div>` : ''}
+        </div>
+        <span class="class-chev">${chevron}</span>
+      </div>
+      <div class="class-body" ${expanded ? '' : 'hidden'}>
+        <div class="class-block">
+          <div class="class-block-title">课次安排</div>
+          <div class="lesson-list">${regularRows}</div>
+        </div>
+        ${extras.length ? `
+        <div class="class-block">
+          <div class="class-block-title">加时课</div>
+          <div class="lesson-list">${extraRows}</div>
+        </div>` : ''}
+      </div>
+    </div>`;
+  };
+
+  const renderGroup = (title, list, emptyText) => `
+    <div class="section-head" style="margin-top:18px"><h3>${title}</h3><span class="badge ${list.length ? 'blue' : 'gray'}">${list.length} 个班级</span></div>
+    ${list.length
+      ? `<div class="class-list">${list.map((c, i) => renderCard(c, i)).join('')}</div>`
+      : `<div class="empty small">${emptyText}</div>`}`;
+  html += renderGroup('未排课班级', unscheduled, '暂无未排课班级，可点上方「新建班级」或在已排课班级继续加课。');
+  html += renderGroup('已排课班级', scheduled, '暂无已排课班级，点未排课班级操作里的「排课」安排课程。');
+  html += `</div>`;
+  content.innerHTML = html;
+}
+
+function mySchedule() {
+  const dayNames = ['周一', '周二', '周三', '周四', '周五', '周六', '周日'];
+  // 我的课表：本人带的课（本人班级课次）＋ 以本人为授课老师的额外课 ＋ 本人创建的额外课（即使点名其他老师授课）
+  const mine = data.lessons.filter(l => {
+    // 未排课草稿（scheduled=false）只在「我的班级」未排课分组里操作，不进入我的课表网格
+    if (!l.scheduled) return false;
+    return isMineLesson(l);
+  });
+  const draftCount = mine.filter(l => !l.published && l.scheduled).length;
+  const viewTabs = `
+    <div class="view-tabs">
+      <button class="small-btn ${scheduleView === 'week' ? 'active' : ''}" onclick="setScheduleView('week')">周视图</button>
+      <button class="small-btn ${scheduleView === 'month' ? 'active' : ''}" onclick="setScheduleView('month')">月视图</button>
+      <button class="small-btn ${scheduleView === 'year' ? 'active' : ''}" onclick="setScheduleView('year')">年视图</button>
+    </div>`;
+  const nav = scheduleView === 'week'
+    ? `<button class="small-btn" onclick="switchWeek(-1)">上一周</button>${weekOffset !== 0 ? '<button class="small-btn" onclick="backThisWeek()">回到本周</button>' : ''}<button class="small-btn" onclick="switchWeek(1)">下周课表</button>`
+    : scheduleView === 'month'
+    ? `<button class="small-btn" onclick="shiftMonth(-1)">上月</button><button class="small-btn" onclick="shiftMonth(1)">下月</button>`
+    : `<button class="small-btn" onclick="shiftYear(-1)">上一年</button><button class="small-btn" onclick="shiftYear(1)">下一年</button>`;
+  const title = scheduleView === 'week' ? weekLabel(weekOffset) : scheduleView === 'month' ? monthLabel() : `${yearCursor} 年`;
+  let body = '';
+  if (scheduleView === 'week') {
+    const dates = weekDates(weekOffset);
+    body = renderPeriodGrid(dates, mine.filter(l => dates.includes(l.date)), true);
+    body += studentWeekPanel(dates, currentTeacherId);
+  } else if (scheduleView === 'month') {
+    body = renderMonthView(mine);
+  } else {
+    body = renderYearView(mine);
+  }
+  content.innerHTML = `<div class="card"><div class="section-head"><h2>${title}</h2><div class="mini-actions">${viewTabs}${nav}</div></div>
+    <div class="section-head" style="margin-bottom:10px"><span class="badge purple">课程在「我的班级」点排课后自动进入此处；点「同步」后才会出现在排课首页</span>${draftCount ? `<span class="badge orange">${draftCount} 节待同步</span>` : ''}</div>
+    ${body}
+  </div>`;
+  bindStudentWeekFilter('stuWeekSearchMine');
+}
+
+// 周/月/年视图共用的课程卡片
+window.setScheduleView = function(v) { scheduleView = v; render(); };
+window.shiftMonth = function(delta) {
+  let [y, m] = monthCursor.split('-').map(Number);
+  const d = new Date(y, m - 1 + delta, 1);
+  monthCursor = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+  render();
+};
+window.shiftYear = function(delta) { yearCursor = yearCursor + delta; render(); };
+function monthLabel() { return `${monthCursor}（${monthCursor.slice(0, 4)}年${Number(monthCursor.slice(5))}月）`; }
+
+// 月视图：当月日期网格，每格列出当天课次
+function renderMonthView(mine) {
+  const [y, m] = monthCursor.split('-').map(Number);
+  const first = new Date(y, m - 1, 1);
+  const startDow = (first.getDay() + 6) % 7; // 周一=0
+  const daysInMonth = new Date(y, m, 0).getDate();
+  const cells = [];
+  for (let i = 0; i < startDow; i++) cells.push(null);
+  for (let d = 1; d <= daysInMonth; d++) cells.push(`${y}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`);
+  while (cells.length % 7 !== 0) cells.push(null);
+  const today = new Date().toISOString().slice(0, 10);
+  const head = ['周一', '周二', '周三', '周四', '周五', '周六', '周日'].map(n => `<div class="m-head">${n}</div>`).join('');
+  const grid = cells.map(date => {
+    if (!date) return '<div class="m-cell empty"></div>';
+    const dayLessons = mine.filter(l => l.date === date).sort((a, b) => a.time.localeCompare(b.time));
+    const isToday = date === today;
+    return `<div class="m-cell ${isToday ? 'today' : ''}"><div class="m-date">${Number(date.slice(8))}</div>${dayLessons.map(l => monthLessonBlock(l, false)).join('') || ''}</div>`;
+  }).join('');
+  const total = mine.filter(l => l.date.startsWith(monthCursor)).length;
+  return `<div class="badge blue" style="margin-bottom:10px">本月共 ${total} 节课</div><div class="month-grid">${head}${grid}</div>`;
+}
+
+// 年视图：12 个月汇总卡片，每月列出节数与课次清单
+function renderYearView(mine) {
+  const yearLessons = mine.filter(l => l.date.startsWith(String(yearCursor)));
+  const months = [];
+  for (let m = 1; m <= 12; m++) {
+    const prefix = `${yearCursor}-${String(m).padStart(2, '0')}`;
+    const list = yearLessons.filter(l => l.date.startsWith(prefix)).sort((a, b) => a.date.localeCompare(b.date) || a.time.localeCompare(b.time));
+    months.push({ m, list });
+  }
+  const total = yearLessons.length;
+  const cards = months.map(({ m, list }) => {
+    const rows = list.slice(0, 6).map(l => yearRow(l, false)).join('');
+    const more = list.length > 6 ? `<div class="stat-note">…共 ${list.length} 节，其余略</div>` : '';
+    return `<div class="year-card"><div class="year-card-head"><strong>${m} 月</strong><span class="badge blue">${list.length} 节</span></div>${rows || '<div class="empty small">本月无课</div>'}${more}</div>`;
+  }).join('');
+  return `<div class="badge blue" style="margin-bottom:10px">${yearCursor} 年共 ${total} 节课</div><div class="year-grid">${cards}</div>`;
+}
+
+// 手动发布制：把课次同步到排课首页 / 从首页移除
+window.publishLesson = function(id) {
+  const l = data.lessons.find(x => x.id === id);
+  if (!l) return;
+  l.published = true;
+  saveData(data); render(); toast('已同步到排课首页');
+};
+window.unsyncLesson = function(id) {
+  const l = data.lessons.find(x => x.id === id);
+  if (!l) return;
+  l.published = false;
+  saveData(data); render(); toast('已从排课首页移除，仍保留在我的课表');
+};
+
+// 取消排课：撤销落定，退出签到点名，并从首页移除（保留课程信息在我的课表）
+// 周期班连带撤销同班所有已排课次（含 recurring 铺开节），使班级回流「未排课班级」
+// 取消一组加课的排课：整组退出课表与签到点名（scheduled/published 置 false），记录保留，可再排回
+window.cancelExtraGroup = function(id) {
+  const l = data.lessons.find(x => x.id === id);
+  if (!l) return;
+  const groupSize = l.groupKey ? data.lessons.filter(x => x.groupKey === l.groupKey).length : 1;
+  const msg = groupSize > 1
+    ? `确定取消这组 ${groupSize} 节加课的排课吗？将退出我的课表与签到点名（记录保留，可重新排回）。`
+    : '确定取消这节加课的排课吗？将退出我的课表与签到点名（记录保留，可重新排回）。';
+  if (!confirm(msg)) return;
+  data.lessons.forEach(x => {
+    if (l.groupKey && x.groupKey === l.groupKey) { x.scheduled = false; x.published = false; }
+    else if (!l.groupKey && x.id === id) { x.scheduled = false; x.published = false; }
+  });
+  saveData(data); render(); toast('已取消排课，加课记录保留');
+};
+
+window.cancelSchedule = function(id) {
+  const l = data.lessons.find(x => x.id === id);
+  if (!l) return;
+  if (!confirm('确定取消排课吗？该班级课程将退出签到点名，并从排课首页移除（保留课程信息）。')) return;
+  const courseId = l.courseId;
+  data.lessons.forEach(x => {
+    if (x.courseId === courseId && x.scheduled) {
+      x.scheduled = false;
+      x.published = false;
+    }
+  });
+  saveData(data); render(); toast('已取消排课，班级回到未排课');
+};
+
+// 删除单条课次/加课：从课表中彻底移除该节（含考勤记录）。
+// 加课若属于同一重复组（groupKey），删除时任一节连带整组全部铺开节，避免课表/点名残留。
+window.deleteLessonRow = function(id) {
+  const l = data.lessons.find(x => x.id === id);
+  if (!l) return;
+  const isGroupExtra = l.kind === 'extra' && l.groupKey;
+  const groupSize = isGroupExtra ? data.lessons.filter(x => x.groupKey === l.groupKey).length : 1;
+  const label = l.kind === 'extra' ? (l.title || '加课') : `${l.date} ${l.time}`;
+  const confirmMsg = isGroupExtra && groupSize > 1
+    ? `确定删除「${label}」整组 ${groupSize} 节加课吗？删除后课表、我的课表与签到点名都会一并移除，不可恢复。`
+    : `确定删除这一节「${label}」吗？删除后不可恢复。`;
+  if (!confirm(confirmMsg)) return;
+  let removed = [];
+  if (isGroupExtra) {
+    removed = data.lessons.filter(x => x.groupKey === l.groupKey).map(x => x.id);
+    data.lessons = data.lessons.filter(x => x.groupKey !== l.groupKey);
+  } else {
+    removed = [id];
+    data.lessons = data.lessons.filter(x => x.id !== id);
+  }
+  markDeleted(removed);
+  saveData(data); render(); toast(isGroupExtra && groupSize > 1 ? '整组加课已删除' : '已删除该节课程');
+};
+
+function attendance() {
+  const inRange = pageDateSet();
+  // 待点名：本人班级课次 ＋ 以本人为授课老师的额外课 ＋ 本人创建的额外课；按授课老师/创建人归属
+  const mine = data.lessons.filter(l => isMineLesson(l)).filter(l => inRange.has(l.date)).sort((a, b) => a.date.localeCompare(b.date) || a.time.localeCompare(b.time));
+  // 只有点「排课」落定（scheduled）的课次才进入待点名；草稿未排课不显示
+  // 待点名按当前周/月/年视图范围过滤
+  const pending = mine.filter(l => l.status !== 'completed' && l.scheduled);
+  const done = mine.filter(l => l.status === 'completed');
+  let html = `<div class="card"><div class="section-head"><div class="mini-actions"><span class="badge orange">上课自动累计课时，不扣课时；点错可点编辑修改</span></div></div>
+    <div class="section-head" style="margin-top:8px"><div class="mini-actions toolbar-row">${pageViewTabs()}${pageNav()}<button class="small-btn export-btn" onclick="exportAttendanceCsv()">导出 Excel</button></div></div>`;
+  // pending list
+  html += `<div class="section-head" style="margin-top:8px"><h3>待点名课程 ${pageTitle()}</h3><span class="stat-note" style="color:#e0564a">只显示当前视图范围内的签到课程</span></div><div class="table-wrap"><table><thead><tr><th>课程</th><th>日期</th><th>星期</th><th>上课时间</th><th>学生</th><th>操作</th></tr></thead><tbody>${pending.map(l => {
+    return `<tr><td>${l.title}</td><td>${l.date}</td><td>${weekdayLabel(l.date)}</td><td>${l.time}</td><td>${lessonStudentIds(l).map(studentName).join('、') || '未分配'}</td><td><button class="small-btn success" onclick="openAttendance('${l.id}')">签到点名</button></td></tr>`;
+  }).join('') || '<tr><td colspan="6">暂无待点名课程</td></tr>'}</tbody></table></div>`;
+  // completed list
+  html += `<div class="section-head" style="margin-top:20px"><h3>已点名课程（${done.length}）</h3></div><div class="table-wrap"><table><thead><tr><th>课程</th><th>日期</th><th>星期</th><th>上课时间</th><th>学生上课情况</th><th>操作</th></tr></thead><tbody>${done.map(l => {
+    const rows = lessonStudentIds(l).map(sid => {
+      const s = data.students.find(x => x.id === sid);
+      const reason = l.attendance?.[sid] === 'leave' && l.leaveReason?.[sid] ? ` <span class="stat-note">（${l.leaveReason[sid]}）</span>` : '';
+      return `<div class="ledger-row">${s?.name || sid}：${statusBadgeHtml(l.attendance?.[sid])}${reason}</div>`;
+    }).join('');
+    return `<tr><td>${l.title}</td><td>${l.date}</td><td>${weekdayLabel(l.date)}</td><td>${l.time}</td><td>${rows}</td><td><div class="mini-actions"><span class="badge green">完成</span><button class="small-btn" onclick="openAttendance('${l.id}')">编辑</button></div></td></tr>`;
+  }).join('') || '<tr><td colspan="6">暂无已点名课程</td></tr>'}</tbody></table></div></div>`;
+  content.innerHTML = html;
+}
+
+// 我的学生聚合：本人班级学生 + 已排课次出勤统计，供页面渲染与导出共用
+// 每个学生产出多条「条目」：常规班级一条，每节加课（extra）单独一条；每条带周几/时间/上课/请假
+function buildMyStudentsAgg() {
+  const myCourses = data.courses.filter(c => c.teacherId === currentTeacherId);
+  const myLessonIds = new Set(data.lessons.filter(l => l.scheduled && isMineLesson(l)).map(l => l.id));
+  const agg = {};
+  const ensure = sid => {
+    if (!agg[sid]) agg[sid] = { sid, name: studentName(sid), entries: [], present: 0, leave: 0 };
+    return agg[sid];
+  };
+  myCourses.forEach(course => {
+    (course.students || []).forEach(sid => {
+      const a = ensure(sid);
+      if (!a.entries.some(e => e.kind === 'course' && e.name === course.name)) {
+        a.entries.push({ kind: 'course', name: course.name, weekday: '', time: '', present: 0, leave: 0 });
+      }
+    });
+  });
+  data.lessons.forEach(l => {
+    if (!myLessonIds.has(l.id)) return;
+    const isExtra = l.kind === 'extra';
+    lessonStudentIds(l).forEach(sid => {
+      const a = ensure(sid);
+      const att = l.attendance?.[sid];
+      const p = att === 'present' ? 1 : 0;
+      const lv = att === 'leave' ? 1 : 0;
+      a.present += p; a.leave += lv;
+      if (isExtra) {
+        // 加课单独一条：名称用加课标题，周几/时间/上课/请假
+        a.entries.push({ kind: 'extra', name: l.title || '加课', weekday: weekdayLabel(l.date), time: l.time, present: p, leave: lv });
+      } else {
+        // 常规班级：归并到班级条目，累计上课/请假
+        const e = a.entries.find(x => x.kind === 'course' && x.name === courseName(l.courseId));
+        if (e) { e.present += p; e.leave += lv; if (!e.weekday) e.weekday = weekdayLabel(l.date); if (!e.time) e.time = l.time; }
+      }
+    });
+  });
+  // 按上课时间先后排序：先上课的排上面；未排课（无时间）排最后，同时间按姓名
+  const startMin = t => { const m = (t || '').match(/(\d{1,2}):(\d{2})/); return m ? +m[1] * 60 + +m[2] : 99999; };
+  const rows = Object.values(agg);
+  rows.forEach(r => r.entries.sort((a, b) => startMin(a.time) - startMin(b.time)));
+  rows.sort((a, b) => {
+    const ka = Math.min(...a.entries.map(e => startMin(e.time)));
+    const kb = Math.min(...b.entries.map(e => startMin(e.time)));
+    return ka - kb || a.name.localeCompare(b.name, 'zh');
+  });
+  return rows;
+}
+
+// 我的学生页导出：学生目录（姓名/课程/周几/时间/上课次数/请假次数），加课单独成行
+window.exportMyStudentsCsv = function() {
+  const rows = buildMyStudentsAgg();
+  if (rows.length === 0) return toast('暂无学生可导出');
+  const body = [['学生姓名', '课程（班级）', '星期', '上课时间', '累计上课次数', '请假次数']];
+  rows.forEach(r => {
+    if (!r.entries.length) body.push([r.name, '未排课', '', '', r.present, r.leave]);
+    r.entries.forEach(e => body.push([r.name, e.name, e.weekday || '未排课', e.time || '—', e.present, e.leave]));
+  });
+  downloadCsv(`我的学生_${teacherName(currentTeacherId)}.csv`, body[0], body.slice(1));
+};
+
+function myStudents() {
+  // 本人带的学生：来自本人班级；上课/请假次数来自签到点名（全部本人已排课次的 attendance）
+  // 常规班级一行，每节加课单独一行；周几上课只显周几不显时间
+  const rows = buildMyStudentsAgg();
+  const rowsHtml = rows.map(r => {
+    const entries = r.entries.length ? r.entries : [{ kind: 'course', name: '未排课', weekday: '', time: '', present: r.present, leave: r.leave }];
+    const first = entries[0];
+    const head = `<td rowspan="${entries.length}"><strong>${r.name}</strong></td>`;
+    return entries.map((e, i) => {
+      const cls = e.kind === 'extra' ? 'extra-row' : '';
+      return `<tr class="stu-entry-row ${cls}" data-name="${r.name}">${i === 0 ? head : ''}
+        <td>${e.kind === 'extra' ? `<span class="badge orange">加课</span> ${e.name}` : e.name}</td>
+        <td>${e.weekday || '<span class="stat-note">未排课</span>'}</td>
+        <td>${e.time || '<span class="stat-note">—</span>'}</td>
+        <td><span class="badge green">${e.present} 次</span></td>
+        <td><span class="badge orange">${e.leave} 次</span></td>
+      </tr>`;
+    }).join('');
+  }).join('');
+  content.innerHTML = `<div class="card">
+    <div class="section-head"><h3>我的学生</h3><div class="mini-actions"><input type="search" id="myStudentSearch" placeholder="输入学生姓名筛选" style="max-width:240px" /><button class="small-btn" onclick="exportMyStudentsCsv()">导出 Excel</button></div></div>
+    <div class="table-wrap"><table><thead><tr><th>学生姓名</th><th>课程（班级）</th><th>星期</th><th>上课时间</th><th>累计上课次数</th><th>请假次数</th></tr></thead><tbody>${rowsHtml || '<tr><td colspan="6" class="empty">暂无学生，可在我的班级录入学生</td></tr>'}</tbody></table></div>
+    <p class="stat-note" style="margin-top:10px">上课次数、请假次数来自签到点名记录；加课单独成行。</p>
+  </div>`;
+  const search = document.getElementById('myStudentSearch');
+  search?.addEventListener('input', e => {
+    const kw = e.target.value.trim().toLowerCase();
+    document.querySelectorAll('#content tr.stu-entry-row').forEach(tr => {
+      tr.style.display = (!kw || (tr.dataset.name || '').toLowerCase().includes(kw)) ? '' : 'none';
+    });
+  });
+}
+
+function lessonData() {
+  const myCourses = data.courses.filter(c => c.teacherId === currentTeacherId);
+  // 本老师名下全部学生（按学生视角用）
+  const allMyStudentIds = new Set();
+  myCourses.forEach(c => (c.students || []).forEach(sid => allMyStudentIds.add(sid)));
+  // 班级下拉（按班级视角用）
+  const courseOptions = ['<option value="">选择班级</option>']
+    .concat(myCourses.map(c => `<option value="${c.id}" ${c.id === ledgerCourseId ? 'selected' : ''}>${c.name}</option>`))
+    .join('');
+  // 学生下拉：按班级视角列该班学生；按学生视角列本老师全部学生
+  let studentPool = new Set();
+  if (ledgerMode === 'course') {
+    const c = myCourses.find(x => x.id === ledgerCourseId);
+    (c?.students || []).forEach(sid => studentPool.add(sid));
+  } else {
+    allMyStudentIds.forEach(sid => studentPool.add(sid));
+  }
+  const studentOptions = ['<option value="">学生姓名</option>']
+    .concat([...studentPool].map(sid => {
+      const s = data.students.find(x => x.id === sid);
+      return `<option value="${sid}" ${sid === ledgerStudentId ? 'selected' : ''}>${s?.name || sid}</option>`;
+    }))
+    .join('');
+  const rangeOpts = [['all', '全部时间'], ['week', '本周'], ['month', '本月'], ['year', '本年'], ['custom', '自定义区间']]
+    .map(([v, t]) => `<option value="${v}" ${ledgerRange === v ? 'selected' : ''}>${t}</option>`).join('');
+  const modeTabs = `
+    <div class="mode-tabs" style="display:inline-flex;gap:6px;margin-right:8px">
+      <button class="small-btn ${ledgerMode === 'course' ? 'primary' : ''}" onclick="setLedgerMode('course')">按班级看出勤</button>
+      <button class="small-btn ${ledgerMode === 'student' ? 'primary' : ''}" onclick="setLedgerMode('student')">按学生看出勤</button>
+    </div>`;
+  let html = `<div class="card"><div class="section-head ledger-toolbar"><div class="mini-actions">
+    ${modeTabs}
+    ${ledgerMode === 'course' ? `<select id="coursePicker" style="max-width:220px">${courseOptions}</select>` : `<select id="studentPicker" style="max-width:180px">${studentOptions}</select>`}
+    <select id="rangePicker">${rangeOpts}</select>
+    <span class="range-custom" style="display:${ledgerRange === 'custom' ? 'inline-flex' : 'none'}"><input id="rangeStart" type="date" value="${ledgerStart}" /><span>至</span><input id="rangeEnd" type="date" value="${ledgerEnd}" /></span>
+  </div></div>`;
+
+  if (!myCourses.length && !allMyStudentIds.size) {
+    html += '<div class="empty">当前老师还没有分配班级或学生</div></div>';
+  } else if (ledgerMode === 'course') {
+    html += renderLedgerByCourse(myCourses);
+  } else {
+    html += renderLedgerByStudent();
+  }
+  content.innerHTML = html;
+  $('#coursePicker')?.addEventListener('change', e => { ledgerCourseId = e.target.value; ledgerStudentId = ''; render(); });
+  $('#studentPicker')?.addEventListener('change', e => { ledgerStudentId = e.target.value; render(); });
+  $('#rangePicker')?.addEventListener('change', e => { ledgerRange = e.target.value; render(); });
+  $('#rangeStart')?.addEventListener('change', e => { ledgerStart = e.target.value; render(); });
+  $('#rangeEnd')?.addEventListener('change', e => { ledgerEnd = e.target.value; render(); });
+}
+
+window.setLedgerMode = function(mode) {
+  ledgerMode = mode;
+  ledgerCourseId = ''; ledgerStudentId = '';
+  render();
+};
+
+// 按班级看出勤：选定班级后逐次课显示日期/时间/每生考勤/累计
+function renderLedgerByCourse(myCourses) {
+  // 选定班级只看该班；未选则列出本老师全部班级（与按学生看出勤一致）
+  const targets = ledgerCourseId
+    ? myCourses.filter(c => c.id === ledgerCourseId)
+    : myCourses;
+  if (!targets.length) return '<div class="empty">暂无可查看的班级，先在「我的班级」新建并排课</div>';
+
+  let totalPresent = 0, totalLeave = 0;
+  const blocks = targets.map(course => {
+    const courseLessons = data.lessons.filter(l => (l.courseId === course.id || (l.kind === 'extra' && l.courseId === course.id)) && inLedgerRange(l.date))
+      .sort((a, b) => a.date.localeCompare(b.date) || a.time.localeCompare(b.time));
+    const summary = {};
+    (course.students || []).forEach(sid => { summary[sid] = { present: 0, leave: 0 }; });
+    courseLessons.forEach(l => {
+      lessonStudentIds(l).forEach(sid => {
+        summary[sid] = summary[sid] || { present: 0, leave: 0 };
+        const st = l.attendance?.[sid];
+        if (st === 'present') summary[sid].present++;
+        else if (st === 'leave') summary[sid].leave++;
+      });
+    });
+    let cPresent = 0, cLeave = 0;
+    const rows = courseLessons.map(l => {
+      const lessonSids = lessonStudentIds(l);
+      const studentCells = lessonSids.map(sid => {
+        const s = data.students.find(x => x.id === sid);
+        const sm = summary[sid] || { present: 0, leave: 0 };
+        const reason = l.attendance?.[sid] === 'leave' && l.leaveReason?.[sid] ? ` <span class="stat-note">请假：${l.leaveReason[sid]}</span>` : '';
+        return `<div class="ledger-row"><strong>${s?.name || sid}</strong>：${statusBadgeHtml(l.attendance?.[sid])}${reason} <span class="stat-note">累计 上课 ${sm.present}｜请假 ${sm.leave}</span></div>`;
+      }).join('');
+      const studentNames = lessonSids.map(sid => {
+        const s = data.students.find(x => x.id === sid);
+        return s?.name || sid;
+      }).join('、');
+      const p = lessonSids.filter(sid => l.attendance?.[sid] === 'present').length;
+      const lv = lessonSids.filter(sid => l.attendance?.[sid] === 'leave').length;
+      cPresent += p; cLeave += lv;
+      return `<tr><td><strong>${course.name}</strong></td><td>${studentNames || '—'}</td><td class="schedule-date">${l.date}</td><td class="schedule-time">${l.time}</td><td>${studentCells || '—'}</td><td><span class="badge green">${p} 次</span></td><td><span class="badge orange">${lv} 次</span></td><td><button class="small-btn" onclick="openAttendance('${l.id}')">编辑</button></td></tr>`;
+    }).join('') || '<tr><td colspan="8">该班级在所选时间范围内暂无上课记录</td></tr>';
+    totalPresent += cPresent; totalLeave += cLeave;
+    return `<div class="section-head" style="margin-top:14px"><h3>${course.name}</h3><div class="mini-actions"><span class="badge blue">${courseLessons.length} 次课</span><span class="badge green">上课 ${cPresent} 次</span><span class="badge orange">请假 ${cLeave} 次</span><button class="small-btn" onclick="exportLedgerCsv('${course.id}')">导出 Excel</button></div></div>
+      <div class="table-wrap"><table><thead><tr><th>班级</th><th>学生</th><th>日期</th><th>时间</th><th>学生考勤（上课/请假/未点名）＋累计</th><th>上课次数</th><th>请假次数</th><th>操作</th></tr></thead><tbody>${rows}</tbody></table></div>`;
+  }).join('');
+
+  return `<div class="section-head" style="margin-top:8px"><h3>按班级看出勤</h3><div class="mini-actions"><span class="badge green">合计上课 ${totalPresent} 次</span><span class="badge orange">合计请假 ${totalLeave} 次</span></div></div>${blocks}`;
+}
+
+// 按学生看出勤：选定学生后列出其在时间范围内上过的每节课（日期/时间/班级/考勤）并累计
+function renderLedgerByStudent() {
+  // 确定要展示的学生集合：选了学生用该学生；否则按姓名输入框过滤本老师全部学生
+  const myCourses = data.courses.filter(c => c.teacherId === currentTeacherId);
+  const pool = new Set();
+  myCourses.forEach(c => (c.students || []).forEach(sid => pool.add(sid)));
+  let targetSids = ledgerStudentId && pool.has(ledgerStudentId) ? [ledgerStudentId] : [...pool];
+  if (!targetSids.length) return '<div class="empty">暂无可查看的学生，先在「我的班级」添加学生并排课</div>';
+
+  let present = 0, leave = 0;
+  const rowsHtml = targetSids.map(sid => {
+    const student = data.students.find(s => s.id === sid);
+    const myLessons = data.lessons.filter(l => l.teacherId === currentTeacherId && inLedgerRange(l.date) && lessonStudentIds(l).includes(sid))
+      .sort((a, b) => a.date.localeCompare(b.date) || a.time.localeCompare(b.time));
+    let p = 0, lv = 0;
+    myLessons.forEach(l => {
+      const att = l.attendance?.[sid];
+      if (att === 'present') p++;
+      else if (att === 'leave') lv++;
+    });
+    present += p; leave += lv;
+    const detail = myLessons.map(l => {
+      const att = l.attendance?.[sid];
+      const reason = att === 'leave' ? (l.leaveReason?.[sid] || '') : '';
+      const cname = l.kind === 'extra' ? (l.title || '额外课') : courseName(l.courseId);
+      return `<tr><td><strong>${student?.name || sid}</strong></td><td>${cname}</td><td class="schedule-date">${l.date}</td><td class="schedule-time">${l.time}</td><td>${statusBadgeHtml(att)}</td><td>${reason || '—'}</td><td><button class="small-btn" onclick="openAttendance('${l.id}')">编辑</button></td></tr>`;
+    }).join('') || '<tr><td colspan="7">该学生在所选时间范围内暂无上课记录</td></tr>';
+    return `<div class="section-head" style="margin-top:14px"><h3>${student?.name || sid} 的出勤记录</h3><div class="mini-actions"><span class="badge green">上课 ${p} 次</span><span class="badge orange">请假 ${lv} 次</span><button class="small-btn" onclick="exportStudentLedgerCsv('${sid}')">导出 Excel</button></div></div>
+      <div class="table-wrap"><table><thead><tr><th>学生</th><th>班级</th><th>日期</th><th>时间</th><th>考勤</th><th>请假理由</th><th>操作</th></tr></thead><tbody>${detail}</tbody></table></div>`;
+  }).join('');
+  return `<div class="section-head" style="margin-top:8px"><h3>按学生看出勤</h3><div class="mini-actions"><span class="badge green">合计上课 ${present} 次</span><span class="badge orange">合计请假 ${leave} 次</span></div></div>${rowsHtml}`;
+}
+
+function overlaps(a, b) {
+  const [aStart, aEnd] = a.split('-').map(v => v.trim());
+  const [bStart, bEnd] = b.split('-').map(v => v.trim());
+  return aStart < bEnd && bStart < aEnd;
+}
+
+window.openAttendance = function(lessonId) {
+  const lesson = data.lessons.find(l => l.id === lessonId);
+  const course = data.courses.find(c => c.id === lesson.courseId);
+  const rows = lessonStudentIds(lesson).map(sid => {
+    const student = data.students.find(s => s.id === sid);
+    const current = lesson.attendance[sid] || '';
+    const reason = (lesson.leaveReason && lesson.leaveReason[sid]) || '';
+    const reasonBox = `<input class="att-leave-reason" data-leave-reason="${sid}" placeholder="请假理由（选填，如：生病、家里有事）" value="${reason}" style="display:${current === 'leave' ? 'block' : 'none'};margin-top:6px" />`;
+    return `<div class="field"><label>${student.name}（已累计 ${student.attended || 0} 课时）</label><select data-student="${sid}" onchange="toggleLeaveReason(this)"><option value="" ${current === '' ? 'selected' : ''}>未点名（清空选择）</option><option value="present" ${current === 'present' ? 'selected' : ''}>上课</option><option value="leave" ${current === 'leave' ? 'selected' : ''}>请假</option></select>${reasonBox}</div>`;
+  }).join('');
+  const btnText = lesson.status === 'completed' ? '保存修改' : '确认并累计课时';
+  openModal('签到点名', `${rows}
+    <div class="field"><label>补录新学生（把新来的学生加进本次课程）</label>
+      <div id="attNewStudents"></div>
+      <button class="small-btn" type="button" onclick="addAttNewStudentRow()">＋ 补录新学生</button>
+    </div>
+    <button class="primary" onclick="submitAttendance('${lessonId}')">${btnText}</button>`);
+};
+
+window.toggleLeaveReason = function(sel) {
+  const box = sel.parentElement.querySelector('.att-leave-reason');
+  if (box) box.style.display = sel.value === 'leave' ? 'block' : 'none';
+};
+
+window.addAttNewStudentRow = function() {
+  const box = $('#attNewStudents');
+  const row = document.createElement('div');
+  row.className = 'field';
+  row.innerHTML = `<label>新学生姓名</label><input class="att-new-student-name" placeholder="例如：张子涵" /><select class="att-new-status" onchange="toggleLeaveReason(this)"><option value="present">上课</option><option value="leave">请假</option><option value="">未点名（清空选择）</option></select><input class="att-leave-reason" placeholder="请假理由（选填）" style="display:none;margin-top:6px" />`;
+  box.appendChild(row);
+};
+
+window.submitAttendance = function(lessonId) {
+  const lesson = data.lessons.find(l => l.id === lessonId);
+  const course = data.courses.find(c => c.id === lesson.courseId);
+  lesson.leaveReason = lesson.leaveReason || {};
+  // 先把补录的新学生加入学生表与班级
+  document.querySelectorAll('#attNewStudents .att-new-student-name').forEach(inp => {
+    const name = inp.value.trim();
+    if (!name) return;
+    const sid = 's' + Date.now() + Math.floor(Math.random() * 1000);
+    data.students.push(createStudent(name, { id: sid, subject: '' }));
+    const targetCourse = course || data.courses.find(c => c.id === lesson.courseId);
+    if (targetCourse && !targetCourse.students.includes(sid)) targetCourse.students.push(sid);
+    if (lesson.kind === 'extra') {
+      lesson.studentIds = lesson.studentIds || [];
+      if (!lesson.studentIds.includes(sid)) lesson.studentIds.push(sid);
+    }
+    const statusSel = inp.parentElement.querySelector('.att-new-status');
+    const newStatus = statusSel ? statusSel.value : 'present';
+    if (newStatus) {
+      lesson.attendance[sid] = newStatus;
+      const reasonInput = inp.parentElement.querySelector('.att-leave-reason');
+      if (reasonInput) lesson.leaveReason[sid] = reasonInput.value.trim();
+    }
+  });
+  // 先回滚本节旧考勤对学生累计课时的影响，再按本次新值累加，避免重复编辑重复计数
+  const rollback = sid => {
+    const stu = data.students.find(x => x.id === sid);
+    if (!stu) return;
+    const old = lesson.attendance[sid];
+    if (old === 'present') stu.attended = Math.max(0, (stu.attended || 0) - 1);
+  };
+  const apply = sid => {
+    const stu = data.students.find(x => x.id === sid);
+    if (!stu) return;
+    const status = document.querySelector(`[data-student="${sid}"]`)?.value;
+    // 空值 = 未点名（清空选择）：删除本节考勤记录，不累计课时
+    if (status === '' || status === undefined || status === null) {
+      delete lesson.attendance[sid];
+      delete lesson.leaveReason[sid];
+      return;
+    }
+    lesson.attendance[sid] = status;
+    if (status === 'present') stu.attended = (stu.attended || 0) + 1;
+    const reasonInput = document.querySelector(`[data-leave-reason="${sid}"]`);
+    if (reasonInput) lesson.leaveReason[sid] = reasonInput.value.trim();
+  };
+  lessonStudentIds(lesson).forEach(sid => { rollback(sid); apply(sid); });
+  lesson.status = 'completed';
+  saveData(data); closeModal(); render(); toast('点名完成，考勤已记入台账');
+};
+
+window.editStudent = function(id) {
+  const s = data.students.find(x => x.id === id);
+  openModal('编辑学生', `<div class="field"><label>学生姓名</label><input id="f-name" value="${s.name}" /></div><div class="field"><label>家长称呼</label><input id="f-parent" value="${s.parent}" /></div><div class="field"><label>联系电话</label><input id="f-phone" value="${s.phone}" /></div><div class="field"><label>备注（学生特点 / 学习情况）</label><input id="f-remark" value="${s.remark || ''}" placeholder="例如：基础薄弱、需多练计算" /></div><button class="primary" onclick="confirmStudent('${id}')">保存</button>`);
+};
+window.confirmStudent = function(id) {
+  const s = data.students.find(x => x.id === id);
+  s.name = $('#f-name').value; s.parent = $('#f-parent').value; s.phone = $('#f-phone').value; s.remark = $('#f-remark').value.trim();
+  saveData(data); closeModal(); render(); toast('学生信息已保存');
+};
+window.editTeacher = function(id) {
+  const t = data.teachers.find(x => x.id === id);
+  openModal('编辑老师', `<div class="field"><label>老师姓名</label><input id="f-name" value="${t.name}" /></div><div class="field"><label>任教科目</label><input id="f-subject" value="${t.subject || ''}" /></div><div class="field"><label>联系电话</label><input id="f-phone" value="${t.phone || ''}" /></div><button class="primary" onclick="confirmTeacher('${id}')">保存</button>`);
+};
+window.confirmTeacher = function(id) {
+  const t = data.teachers.find(x => x.id === id);
+  t.name = $('#f-name').value; t.subject = $('#f-subject').value; t.phone = $('#f-phone').value;
+  saveData(data); closeModal(); render(); toast('老师信息已保存');
+};
+window.openAddTeacher = function() {
+  openModal('新增老师', `<div class="field"><label>老师姓名</label><input id="f-name" placeholder="例如：林老师" /></div><div class="field"><label>任教科目</label><input id="f-subject" placeholder="例如：化学、数学、英语" /></div><div class="field"><label>联系电话</label><input id="f-phone" placeholder="选填" /></div><button class="primary" onclick="addTeacher()">保存</button>`);
+};
+window.addTeacher = function() {
+  const name = $('#f-name').value.trim();
+  if (!name) return toast('请填写老师姓名');
+  data.teachers.push({ id: 't' + Date.now(), name, subject: $('#f-subject').value.trim(), phone: $('#f-phone').value.trim() });
+  saveData(data); closeModal(); render(); toast('老师已新增');
+};
+window.openAddStudent = function() {
+  openModal('新增学生', `<div class="field"><label>学生姓名</label><input id="f-name" placeholder="例如：张子涵" /></div><div class="field"><label>家长称呼</label><input id="f-parent" placeholder="例如：张妈妈" /></div><div class="field"><label>联系电话</label><input id="f-phone" placeholder="选填" /></div><div class="field"><label>备注（学生特点 / 学习情况）</label><input id="f-remark" placeholder="例如：基础薄弱、需多练计算" /></div><button class="primary" onclick="addStudent()">保存</button>`);
+};
+window.addStudent = function() {
+  const name = $('#f-name').value.trim();
+  if (!name) return toast('请填写学生姓名');
+  data.students.push(createStudent(name, { parent: $('#f-parent').value.trim(), phone: $('#f-phone').value.trim(), remark: $('#f-remark').value.trim() }));
+  saveData(data); closeModal(); render(); toast('学生已新增');
+};
+
+// 顶部老师选择器：切换当前老师（我的课表/签到/台账按此过滤）
+function renderTeacherSelect() {
+  const sel = $('#teacherSelect');
+  if (!sel) return;
+  const t = data.teachers.find(x => x.id === currentTeacherId);
+  sel.textContent = t ? `${t.name}` : '未选择老师';
+}
+
+// ===== 打开先选老师：登录层 =====
+function saveLogin() {
+  try { localStorage.setItem(LOGIN_KEY, currentTeacherId || ''); } catch (e) {}
+}
+function renderLogin() {
+  const list = $('#loginTeacherList');
+  const empty = $('#loginEmpty');
+  if (!data.teachers.length) {
+    list.innerHTML = '';
+    empty.style.display = 'block';
+    return;
+  }
+  empty.style.display = 'none';
+  list.innerHTML = data.teachers.map(t => `
+    <div class="login-item" role="button" tabindex="0" data-login-teacher="${t.id}" onclick="askPasscode('${t.id}')">
+      <div class="login-avatar">${(t.name || '?').slice(0, 1)}</div>
+      <div class="login-info">
+        <div class="login-name">${t.name}</div>
+        <div class="login-subject">${[t.phone ? t.phone : '', t.passcode ? '已设口令' : ''].filter(Boolean).join('｜') || '暂无补充信息'}</div>
+      </div>
+      <button class="login-del" title="删除该老师及其名下数据" onclick="event.stopPropagation(); askDeleteTeacher('${t.id}')">删除</button>
+      <div class="login-go">进入 ›</div>
+    </div>`).join('');
+  list.querySelectorAll('[data-login-teacher]').forEach(el => {
+    const act = () => askPasscode(el.dataset.loginTeacher);
+    el.addEventListener('keydown', e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); act(); } });
+  });
+}
+// 点老师卡片：设了口令则先校验，未设口令直接进入
+function askPasscode(teacherId) {
+  const t = data.teachers.find(x => x.id === teacherId);
+  if (!t) return toast('老师不存在');
+  if (!t.passcode) { loginAs(teacherId); return; }
+  openModal(`输入 ${t.name} 的登录口令`, `
+    <div class="field"><label>登录口令</label><input id="passcodeInput" type="password" placeholder="请输入口令" autocomplete="off" /></div>
+    <button class="primary" onclick="verifyPasscode('${teacherId}')">进入工作台</button>`);
+  const inp = $('#passcodeInput');
+  setTimeout(() => { inp?.focus(); inp?.scrollIntoView({ block: 'center', behavior: 'smooth' }); }, 60);
+  inp?.addEventListener('keydown', e => { if (e.key === 'Enter') verifyPasscode(teacherId); });
+}
+window.askPasscode = askPasscode;
+window.verifyPasscode = function(teacherId) {
+  const t = data.teachers.find(x => x.id === teacherId);
+  const val = ($('#passcodeInput')?.value || '').trim();
+  if (!t) return toast('老师不存在');
+  if (val !== t.passcode) { toast('口令不正确，请重试'); return; }
+  closeModal();
+  loginAs(teacherId);
+}
+
+// 删除老师：连人带名下数据全清（班级/课次/只属于他的学生），其他老师保留
+let deleteSmsCode = '';
+let deleteTargetId = '';
+window.askDeleteTeacher = function(teacherId) {
+  const t = data.teachers.find(x => x.id === teacherId);
+  if (!t) return toast('老师不存在');
+  const myCourseIds = new Set(data.courses.filter(c => c.teacherId === teacherId).map(c => c.id));
+  const myCourses = myCourseIds.size;
+  const myLessons = data.lessons.filter(l => isMineLesson(l, teacherId)).length;
+  // 统计只被该老师引用、删后会一并消失的学生
+  const otherRefs = new Set();
+  data.courses.forEach(c => { if (c.teacherId !== teacherId) (c.students || []).forEach(sid => otherRefs.add(sid)); });
+  data.lessons.forEach(l => { if (!isMineLesson(l, teacherId)) (l.studentIds || []).forEach(sid => otherRefs.add(sid)); });
+  const mineStudentIds = new Set();
+  data.courses.forEach(c => { if (c.teacherId === teacherId) (c.students || []).forEach(sid => mineStudentIds.add(sid)); });
+  data.lessons.forEach(l => { if (isMineLesson(l, teacherId)) (l.studentIds || []).forEach(sid => mineStudentIds.add(sid)); });
+  const orphanStudents = [...mineStudentIds].filter(sid => !otherRefs.has(sid)).length;
+  deleteTargetId = teacherId;
+  openModal(`删除老师：${t.name}`, `
+    <div class="field" style="color:#c0392b;font-weight:600">⚠ 将删除 ${t.name} 的账号及其名下全部数据，且不可恢复：</div>
+    <div class="field" style="line-height:1.9">
+      · 班级：<strong>${myCourses}</strong> 个<br>
+      · 课次：<strong>${myLessons}</strong> 节<br>
+      · 仅属于该老师的学生：<strong>${orphanStudents}</strong> 名<br>
+      <span style="color:var(--muted);font-size:12px">其他老师的班级、课次与学生不受影响。</span>
+    </div>
+    <div class="mini-actions"><button class="primary danger" onclick="confirmDeleteTeacherCode()">下一步：验证码确认</button><button class="ghost" data-close>取消</button></div>`);
+};
+// 第一步：弹模拟短信验证码，校验通过后进入第二步口令确认
+window.confirmDeleteTeacherCode = function() {
+  const t = data.teachers.find(x => x.id === deleteTargetId);
+  if (!t) return toast('老师不存在');
+  deleteSmsCode = String(Math.floor(100000 + Math.random() * 900000));
+  const phoneLine = t.phone ? `（已发送至 ${t.phone}）` : '';
+  openModal(`第一步：验证码确认 · 删除 ${t.name}`, `
+    <div class="field" style="color:#c0392b;font-weight:600">⚠ 此操作不可恢复，需两步验证。请先输入短信验证码。${phoneLine}</div>
+    <div class="field"><label>短信验证码（本地模拟下发）</label><div class="stat-note" style="margin-bottom:8px">本次验证码：<strong style="font-size:18px;letter-spacing:2px">${deleteSmsCode}</strong></div><input id="deleteSmsInput" type="text" inputmode="numeric" maxlength="6" placeholder="请输入 6 位验证码" autocomplete="off" /></div>
+    <div class="mini-actions"><button class="primary danger" onclick="verifyDeleteSms()">下一步：口令确认</button><button class="ghost" data-close>取消</button></div>`);
+  const inp = $('#deleteSmsInput');
+  setTimeout(() => { inp?.focus(); }, 60);
+  inp?.addEventListener('keydown', e => { if (e.key === 'Enter') verifyDeleteSms(); });
+};
+// 第一步验证码校验通过 → 打开第二步口令弹窗
+window.verifyDeleteSms = function() {
+  const val = ($('#deleteSmsInput')?.value || '').trim();
+  if (val !== deleteSmsCode) { toast('验证码不正确，请重试'); return; }
+  openDeletePasscodeStep();
+};
+// 第二步：输入该老师口令码，两步都对才删除
+function openDeletePasscodeStep() {
+  const t = data.teachers.find(x => x.id === deleteTargetId);
+  if (!t) return toast('老师不存在');
+  const hasPass = !!(t.passcode && t.passcode.trim());
+  const passLine = hasPass
+    ? `<div class="field"><label>口令码</label><input id="deletePassInput" type="password" placeholder="请输入该老师设置的口令码" autocomplete="off" /></div>`
+    : `<div class="field" style="color:var(--muted)">该老师未设置口令码，第二步可直接确认删除。</div>`;
+  openModal(`第二步：口令确认 · 删除 ${t.name}`, `
+    <div class="field" style="color:#c0392b;font-weight:600">⚠ 验证码已通过。请再输入该老师的口令码完成删除。</div>
+    ${passLine}
+    <div class="mini-actions"><button class="primary danger" onclick="doDeleteTeacher()">确认删除</button><button class="ghost" data-close>取消</button></div>`);
+  const inp = $('#deletePassInput');
+  setTimeout(() => { inp?.focus(); }, 60);
+  inp?.addEventListener('keydown', e => { if (e.key === 'Enter') doDeleteTeacher(); });
+}
+window.doDeleteTeacher = function() {
+  const teacherId = deleteTargetId;
+  const t = data.teachers.find(x => x.id === teacherId);
+  if (!t) return toast('老师不存在');
+  // 第二步口令校验：设了口令必须正确；未设口令跳过
+  if (t.passcode && t.passcode.trim()) {
+    const pass = ($('#deletePassInput')?.value || '').trim();
+    if (pass !== t.passcode) { toast('口令码不正确，请重试'); return; }
+  }
+  const myCourseIds = new Set(data.courses.filter(c => c.teacherId === teacherId).map(c => c.id));
+  // 删除前收集将被移除的全部 id，记入删除黑名单，防止云端合并把它们并回
+  const removedIds = [teacherId, ...[...myCourseIds]];
+  // 删除该老师的班级
+  data.courses = data.courses.filter(c => c.teacherId !== teacherId);
+  // 删除该老师授课/创建的课次，以及其班级下的课次
+  data.lessons = data.lessons.filter(l => {
+    if (l.teacherId === teacherId || l.creatorId === teacherId) { removedIds.push(l.id); return false; }
+    if (l.courseId && myCourseIds.has(l.courseId)) { removedIds.push(l.id); return false; }
+    return true;
+  });
+  // 只被该老师引用的学生一并删除；仍被其他老师引用的保留
+  const usedByOthers = new Set();
+  data.courses.forEach(c => (c.students || []).forEach(sid => usedByOthers.add(sid)));
+  data.lessons.forEach(l => (l.studentIds || []).forEach(sid => usedByOthers.add(sid)));
+  data.students = data.students.filter(s => {
+    if (usedByOthers.has(s.id)) return true;
+    removedIds.push(s.id);
+    return false;
+  });
+  // 删除老师账号本身
+  data.teachers = data.teachers.filter(x => x.id !== teacherId);
+  markDeleted(removedIds);
+  // 若删的是当前登录老师，退出登录
+  if (currentTeacherId === teacherId) { loggedIn = false; currentTeacherId = ''; saveLogin(); }
+  saveData(data);
+  closeModal();
+  renderLogin();
+  toast(`已删除 ${t.name} 及其名下数据`);
+};
+function loginAs(teacherId) {
+  const t = data.teachers.find(x => x.id === teacherId);
+  if (!t) return toast('老师不存在');
+  currentTeacherId = teacherId;
+  loggedIn = true;
+  saveLogin();
+  enterApp();
+  toast(`已进入 ${t.name} 的工作台`);
+}
+function enterApp() {
+  $('#loginScreen').style.display = 'none';
+  $('#appShell').style.display = 'grid';
+  render();
+}
+function enterLogin() {
+  $('#appShell').style.display = 'none';
+  $('#loginScreen').style.display = 'flex';
+  renderLogin();
+}
+function logout() {
+  loggedIn = false;
+  currentTeacherId = '';
+  saveLogin();
+  $('#appShell').style.display = 'none';
+  $('#loginScreen').style.display = 'flex';
+  renderLogin();
+}
+$('#switchTeacher')?.addEventListener('click', logout);
+$('#loginAddTeacher')?.addEventListener('click', () => {
+  const name = $('#loginNewName').value.trim();
+  const passcode = $('#loginNewPasscode').value.trim();
+  const passcode2 = $('#loginNewPasscode2').value.trim();
+  if (!name) return toast('请填写老师姓名');
+  if (passcode && passcode !== passcode2) return toast('两次输入的口令不一致，请重新确认');
+  const id = 't' + Date.now();
+  data.teachers.push({ id, name, subject: '', phone: '', passcode });
+  saveData(data);
+  $('#loginNewName').value = '';
+  $('#loginNewPasscode').value = '';
+  $('#loginNewPasscode2').value = '';
+  renderLogin();
+  toast('老师已完成，点老师卡片输入口令进入');
+});
+
+// 分钟级时间选择：小时滚轮 + 分钟滚轮（5 分钟一档），可点 ± 微调，支持任意分钟
+function pad2(n) { return String(n).padStart(2, '0'); }
+function minuteOptions(selected) {
+  const mins = [];
+  for (let m = 0; m < 60; m += 5) mins.push(m);
+  return mins.map(m => `<option value="${m}" ${m === selected ? 'selected' : ''}>${pad2(m)}</option>`).join('');
+}
+function hourOptions(selected) {
+  const hrs = [];
+  for (let h = 6; h <= 22; h++) hrs.push(h);
+  return hrs.map(h => `<option value="${h}" ${h === selected ? 'selected' : ''}>${pad2(h)}</option>`).join('');
+}
+// 把 "14:30" 拆成 {h,m}
+function parseHM(str) {
+  const [h, m] = (str || '19:00').split(':').map(Number);
+  return { h: h || 0, m: m || 0 };
+}
+// 时间滚轮组件（开始/结束各一组）
+function wheelTimeHtml(prefix, def) {
+  const v = parseHM(def);
+  return `<div class="wheel-time">
+    <div class="wheel-col">
+      <button type="button" class="wheel-step" onclick="stepWheel('${prefix}-h',1)">▲</button>
+      <select id="${prefix}-h" class="wheel-select">${hourOptions(v.h)}</select>
+      <button type="button" class="wheel-step" onclick="stepWheel('${prefix}-h',-1)">▼</button>
+    </div>
+    <span class="wheel-colon">:</span>
+    <div class="wheel-col">
+      <button type="button" class="wheel-step" onclick="stepWheel('${prefix}-m',1)">▲</button>
+      <select id="${prefix}-m" class="wheel-select">${minuteOptions(Math.round(v.m / 5) * 5 % 60)}</select>
+      <button type="button" class="wheel-step" onclick="stepWheel('${prefix}-m',-1)">▼</button>
+    </div>
+  </div>`;
+}
+window.stepWheel = function(id, dir) {
+  const sel = document.getElementById(id);
+  if (!sel) return;
+  const max = id.endsWith('-h') ? 22 : 55;
+  const step = id.endsWith('-h') ? 1 : 5;
+  let v = Number(sel.value) + dir * step;
+  if (id.endsWith('-h')) { if (v < 6) v = 22; if (v > 22) v = 6; }
+  else { if (v < 0) v = 55; if (v > 55) v = 0; }
+  sel.value = v;
+};
+function readWheelTime(prefix) {
+  const h = document.getElementById(prefix + '-h')?.value;
+  const m = document.getElementById(prefix + '-m')?.value;
+  if (h == null || m == null) return '';
+  return `${pad2(Number(h))}:${pad2(Number(m))}`;
+}
+
+// ===== Excel 课程导入：下载模板 + 上传解析，自动新建班级 =====
+// 模板列：班级名称 | 上课日期 | 开始时间 | 结束时间 | 教室 | 重复方式 | 结课截止日期 | 总次数 | 学生名单（顿号/逗号分隔）
+const IMPORT_COLUMNS = ['班级名称', '上课日期', '开始时间', '结束时间', '教室', '重复方式', '结课截止日期', '总次数', '学生名单'];
+const IMPORT_SAMPLE = [
+  ['高一冲刺班', '2026-12-01', '19:30', '21:30', '教室2', 'weekly', '2026-12-31', '', '王小明、李小红'],
+  ['高二提高班', '2026-12-05', '08:00', '10:00', '教室1', 'once', '', '', '张小华']
+];
+
+window.downloadImportTemplate = function() {
+  if (typeof XLSX === 'undefined') return toast('表格组件尚未加载完成，请稍候再试');
+  const ws = XLSX.utils.aoa_to_sheet([IMPORT_COLUMNS, ...IMPORT_SAMPLE]);
+  ws['!cols'] = [{ wch: 14 }, { wch: 12 }, { wch: 10 }, { wch: 10 }, { wch: 10 }, { wch: 9 }, { wch: 13 }, { wch: 8 }, { wch: 22 }];
+  const wb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(wb, ws, '课程导入');
+  XLSX.writeFile(wb, '海口易学-课程导入模板.xlsx');
+};
+
+window.openImportModal = function() {
+  openModal('导入 Excel 新建班级', `
+    <div class="field" style="line-height:1.7;color:#555">
+      填写课程表后上传，系统会按每一行新建一个班级并录入上课时间（默认未排课，导入后可在「我的班级」点「排课」落定）。
+    </div>
+    <div class="field"><label>第一步：下载空白模板（含示例）</label>
+      <button class="ghost" onclick="downloadImportTemplate()">⬇ 下载课程导入模板.xlsx</button>
+    </div>
+    <div class="field"><label>第二步：选择填好的 .xlsx / .csv 文件上传</label>
+      <input id="importFile" type="file" accept=".xlsx,.xls,.csv" />
+      <div class="stat-note" style="margin-top:6px">列顺序：班级名称｜上课日期(YYYY-MM-DD)｜开始时间｜结束时间｜教室｜重复方式(once/weekly/count)｜结课截止日期｜总次数｜学生名单（顿号或逗号分隔）</div>
+    </div>
+    <div id="importPreview" style="max-height:220px;overflow:auto;margin:8px 0"></div>
+    <div class="mini-actions">
+      <button class="primary" id="importConfirm" onclick="runImport()">确认导入并建班</button>
+      <button class="ghost" data-close>取消</button>
+    </div>`);
+  $('#importFile').addEventListener('change', e => readImportFile(e.target.files[0]));
+};
+
+let importRows = [];
+function readImportFile(file) {
+  if (!file) return;
+  if (typeof XLSX === 'undefined') return toast('表格组件尚未加载完成，请稍候再试');
+  const reader = new FileReader();
+  reader.onload = ev => {
+    try {
+      const wb = XLSX.read(ev.target.result, { type: 'array' });
+      const ws = wb.Sheets[wb.SheetNames[0]];
+      const aoa = XLSX.utils.sheet_to_json(ws, { header: 1, raw: false, defval: '' });
+      importRows = parseImportAoa(aoa);
+      const ok = importRows.length;
+      $('#importPreview').innerHTML = `<div class="stat-note" style="${ok ? 'color:#16a34a' : 'color:#c0392b'}">${ok ? `已解析 ${ok} 行，可预览下方；点「确认导入并建班」。` : '未解析到有效行，请检查列名与格式。'}</div>` +
+        (ok ? `<table class="ledger-table"><thead><tr><th>班级</th><th>日期</th><th>时间</th><th>教室</th><th>重复</th><th>学生</th></tr></thead><tbody>${importRows.map(r => `<tr><td>${r.name}</td><td>${r.date}</td><td>${r.start}-${r.end}</td><td>${r.room}</td><td>${r.repeatMode}</td><td>${r.studentNames.join('、')}</td></tr>`).join('')}</tbody></table>` : '');
+    } catch (err) {
+      $('#importPreview').innerHTML = `<div style="color:#c0392b">文件读取失败：${err.message}</div>`;
+    }
+  };
+  reader.readAsArrayBuffer(file);
+}
+
+function normRepeat(v) {
+  const s = String(v || '').trim().toLowerCase();
+  if (['weekly', '每周', '每周重复', 'week'].includes(s)) return 'weekly';
+  if (['count', '按次', '按次上课', '次'].includes(s)) return 'count';
+  return 'once';
+}
+function parseImportAoa(aoa) {
+  if (!Array.isArray(aoa)) return [];
+  // 找到表头行（含“班级名称”），其后为数据
+  let headIdx = aoa.findIndex(r => r.some(c => String(c).trim() === '班级名称'));
+  if (headIdx < 0) headIdx = 0;
+  const rows = [];
+  for (let i = headIdx + 1; i < aoa.length; i++) {
+    const r = aoa[i] || [];
+    const name = String(r[0] || '').trim();
+    const date = String(r[1] || '').trim();
+    const start = String(r[2] || '').trim();
+    const end = String(r[3] || '').trim();
+    if (!name || !date || !start || !end) continue;
+    const room = String(r[4] || '').trim() || 'A201';
+    const repeatMode = normRepeat(r[5]);
+    const endDate = String(r[6] || '').trim();
+    const totalSessions = parseInt(String(r[7] || '').trim(), 10) || 0;
+    const studentNames = String(r[8] || '').split(/[、,，;；\s]+/).map(s => s.trim()).filter(Boolean);
+    rows.push({ name, date, start, end, room, repeatMode, endDate, totalSessions, studentNames });
+  }
+  return rows;
+}
+
+window.runImport = function() {
+  if (!importRows.length) return toast('没有可导入的有效数据，请先选择文件');
+  let created = 0, skipped = 0;
+  importRows.forEach(r => {
+    if (r.start >= r.end) { skipped++; return; }
+    // 学生：已存在同名则复用，否则新建
+    const studentIds = r.studentNames.map(n => {
+      const exist = data.students.find(s => s.name === n);
+      if (exist) return exist.id;
+      const sid = 's' + Date.now() + Math.floor(Math.random() * 100000);
+      data.students.push(createStudent(n, { id: sid }));
+      return sid;
+    });
+    const cid = 'c' + Date.now() + Math.floor(Math.random() * 100000);
+    const repeat = r.repeatMode === 'weekly' ? 'weekly' : 'once';
+    data.courses.push({
+      id: cid, name: r.name, teacherId: currentTeacherId, students: studentIds, room: r.room,
+      repeatMode: r.repeatMode, startDate: r.date, endDate: r.repeatMode === 'weekly' ? r.endDate : '',
+      totalSessions: r.repeatMode === 'count' ? r.totalSessions : null
+    });
+    data.lessons.push({
+      id: 'l' + Date.now() + Math.floor(Math.random() * 100000), courseId: cid, teacherId: currentTeacherId,
+      title: r.name, date: r.date, time: `${r.start}-${r.end}`, room: r.room, status: 'scheduled', repeat,
+      attendance: {}, published: false, scheduled: false, kind: 'template'
+    });
+    created++;
+  });
+  importRows = [];
+  saveData(data); closeModal(); render();
+  toast(`导入完成：新建 ${created} 个班级${skipped ? `，跳过 ${skipped} 行（时间无效）` : ''}，可在「我的班级」点「排课」落定`);
+};
+
+// 老师端：新建班级（录入班级、学生、上课时间）
+window.openClassForm = function(courseId) {
+  const editing = courseId ? data.courses.find(c => c.id === courseId) : null;
+  const editingLesson = editing ? data.lessons.find(l => l.courseId === editing.id) : null;
+  const defStart = editingLesson ? editingLesson.time.split('-')[0] : '19:00';
+  const defEnd = editingLesson ? editingLesson.time.split('-')[1] : '20:30';
+  const existing = data.students.map(s => `<label class="pick-row"><input type="checkbox" value="${s.id}" data-newclass-student ${editing && editing.students.includes(s.id) ? 'checked' : ''}><span class="pick-name">${s.name}</span></label>`).join('');
+  const mode = editing?.repeatMode || (editingLesson?.repeat === 'weekly' ? 'weekly' : 'once');
+  const defStartDate = editing?.startDate || editingLesson?.date || new Date().toISOString().slice(0, 10);
+  const defEndDate = editing?.endDate || '';
+  const defTotal = editing?.totalSessions || 20;
+  openModal(editing ? '编辑班级' : '新建班级（老师）', `
+    <div class="field"><label>授课老师</label><div class="readonly-line">${teacherName(currentTeacherId)}</div></div>
+    <div class="field"><label>班级名称（课程科目，如：高一培优班）</label><input id="tc-name" placeholder="例如：高一培优班" value="${editing ? editing.name : ''}" /></div>
+    <div class="field"><label>重复方式</label><select id="tc-repeatMode" onchange="toggleRepeatMode()">
+      <option value="once" ${mode === 'once' ? 'selected' : ''}>单次（只上这一次）</option>
+      <option value="weekly" ${mode === 'weekly' ? 'selected' : ''}>每周重复（到截止日自动停）</option>
+      <option value="count" ${mode === 'count' ? 'selected' : ''}>按次上课（上满指定次数自动停）</option>
+    </select></div>
+    <div class="field"><label>首次上课日期</label><input id="tc-date" type="date" value="${defStartDate}" /></div>
+    <div class="field"><label>上课时间（滚轮选择，可精确到任意分钟）</label>
+      <div class="wheel-row"><span class="wheel-label">开始</span>${wheelTimeHtml('tc-start', defStart)}<span class="wheel-label">至</span>${wheelTimeHtml('tc-end', defEnd)}</div>
+    </div>
+    <div class="field" id="tc-endDateBox" style="display:${mode === 'weekly' ? 'block' : 'none'}"><label>结课截止日期（每周重复到此日为止）</label><input id="tc-endDate" type="date" value="${defEndDate}" /></div>
+    <div class="field" id="tc-totalBox" style="display:${mode === 'count' ? 'block' : 'none'}"><label>总上课次数（上满此次数自动停）</label><input id="tc-total" type="number" min="1" value="${defTotal}" /></div>
+    <div class="field"><label>教室</label><input id="tc-room" placeholder="例如：A201" value="${editing ? (editing.room || '') : ''}" /></div>
+    <div class="field"><label>班级学生（可多选，也可现场新建）</label><div id="tc-students" class="pick-list">${existing}</div><button class="small-btn" type="button" onclick="addTcStudentRow()">＋ 新建学生</button></div>
+    <button class="primary" onclick="saveTeacherClass('${courseId || ''}')">保存班级信息（暂不排课）</button>`);
+  toggleRepeatMode();
+};
+// 重复方式切换：weekly 显示结束日期，count 显示总次数（班级表单与加课表单共用）
+window.toggleRepeatMode = function(prefix) {
+  const p = prefix || 'tc';
+  const mode = $(`#${p}-repeatMode`)?.value;
+  const endBox = $(`#${p}-endDateBox`);
+  const totalBox = $(`#${p}-totalBox`);
+  if (endBox) endBox.style.display = mode === 'weekly' ? 'block' : 'none';
+  if (totalBox) totalBox.style.display = mode === 'count' ? 'block' : 'none';
+};
+window.toggleExRepeatMode = function() { toggleRepeatMode('ex'); };
+// 表单内追加一行新学生输入框（班级表单与加课表单共用）
+window.addStudentRow = function(prefix, cls) {
+  const p = prefix || 'tc';
+  const box = $(`#${p}-students`);
+  const row = document.createElement('div');
+  row.className = `field ${cls || `${p}-new-student`}`;
+  row.innerHTML = `<label>新学生姓名</label><input class="${p}-new-student-name" placeholder="例如：王小明" />`;
+  box.appendChild(row);
+};
+window.addTcStudentRow = function() { addStudentRow('tc', 'tc-new-student'); };
+window.addExStudentRow = function() { addStudentRow('ex'); };
+window.saveTeacherClass = function(courseId) {
+  const name = $('#tc-name').value.trim();
+  const teacherId = currentTeacherId;
+  const date = $('#tc-date').value;
+  const start = readWheelTime('tc-start');
+  const end = readWheelTime('tc-end');
+  const repeatMode = $('#tc-repeatMode').value; // once | weekly | count
+  const endDate = $('#tc-endDate')?.value || '';
+  const totalSessions = parseInt($('#tc-total')?.value || '0', 10);
+  const room = $('#tc-room').value.trim() || 'A201';
+  if (!name || !date || !start || !end) return toast('请填写班级名称、首次上课日期和上课时间');
+  if (start >= end) return toast('结束时间需晚于开始时间');
+  if (repeatMode === 'weekly' && !endDate) return toast('每周重复请填写结课截止日期');
+  if (repeatMode === 'weekly' && endDate < date) return toast('结课截止日期不能早于首次上课日期');
+  if (repeatMode === 'count' || repeatMode === 'weekly') {
+    if (repeatMode === 'count' && (!totalSessions || totalSessions < 1)) return toast('按次上课请填写至少 1 次的总次数');
+  }
+  const time = `${start}-${end}`;
+  const repeat = repeatMode === 'weekly' ? 'weekly' : 'once';
+  const picked = [...document.querySelectorAll('#tc-students input[data-newclass-student]:checked')].map(i => i.value);
+  const freshRows = [...document.querySelectorAll('#tc-students .tc-new-student')]
+    .map(row => ({ name: row.querySelector('.tc-new-student-name')?.value.trim() }))
+    .filter(r => r.name);
+  const freshIds = freshRows.map(r => {
+    const sid = 's' + Date.now() + Math.floor(Math.random() * 1000);
+    data.students.push(createStudent(r.name, { id: sid }));
+    return sid;
+  });
+  const studentIds = [...picked, ...freshIds];
+  if (courseId) {
+    const course = data.courses.find(c => c.id === courseId);
+    if (!course) return toast('班级不存在');
+    course.name = name; course.teacherId = teacherId; course.students = studentIds; course.room = room;
+    course.repeatMode = repeatMode; course.startDate = date; course.endDate = endDate; course.totalSessions = repeatMode === 'count' ? totalSessions : null;
+    // 同步该班全部常规课次（template 首节 + recurring 铺开节，不含加课 extra）：
+    // 标题/教室/授课老师/上课时间/重复方式全组一致；首节日期更新，后续铺开节保留各自按周日期。
+    data.lessons.forEach(l => {
+      if (l.courseId !== courseId || l.kind === 'extra') return;
+      l.teacherId = teacherId; l.title = name; l.time = time; l.room = room; l.repeat = repeat;
+      if (l.kind === 'template') l.date = date;
+    });
+    currentTeacherId = teacherId;
+    saveData(data); closeModal(); render(); toast('班级已更新，全组课次已同步，可在我的课表同步到首页');
+    return;
+  }
+  const cid = 'c' + Date.now();
+  data.courses.push({ id: cid, name, teacherId, students: studentIds, room, repeatMode, startDate: date, endDate, totalSessions: repeatMode === 'count' ? totalSessions : null });
+  // 新建班级只建班级信息，课程默认未排课（scheduled=false）；需在我的班级点「排课」才落定
+  data.lessons.push({ id: 'l' + Date.now(), courseId: cid, teacherId, title: name, date, time, room, status: 'scheduled', repeat, attendance: {}, published: false, scheduled: false, kind: 'template' });
+  currentTeacherId = teacherId;
+  saveData(data); closeModal(); render(); toast('班级已录入，点「排课」安排上课时间');
+};
+window.deleteClass = function(courseId) {
+  const course = data.courses.find(c => c.id === courseId);
+  if (!course) return;
+  if (!confirm(`确定删除班级「${course.name}」及其全部课次吗？\n\n班级信息与该班所有课次（含加课）将一并移除；学生档案保留在学生目录里，不会删除。`)) return;
+  const removed = [courseId, ...data.lessons.filter(l => l.courseId === courseId).map(l => l.id)];
+  data.courses = data.courses.filter(c => c.id !== courseId);
+  data.lessons = data.lessons.filter(l => l.courseId !== courseId);
+  markDeleted(removed);
+  saveData(data); closeModal(); render(); toast('班级已删除，学生档案已保留');
+};
+
+// 排课冲突检测：同一老师或同一学生在同一天时间重叠即冲突（忽略指定课次；同班课程自身不算冲突）
+function findLessonConflict(teacherId, date, time, courseId, ignoreLessonId, pickedStudents, ignoreGroupKey) {
+  const picked = pickedStudents || (data.courses.find(c => c.id === courseId)?.students || []);
+  return data.lessons.find(l => {
+    if (l.id === ignoreLessonId || l.date !== date) return false;
+    if (!l.scheduled) return false; // 未排课草稿不占用时间，不参与冲突判定
+    if (ignoreGroupKey && l.groupKey === ignoreGroupKey) return false; // 编辑整组时忽略本组旧节
+    if (l.courseId === courseId) return false;
+    const teacherConflict = l.teacherId === teacherId && overlaps(l.time, time);
+    const studentConflict = picked.some(sid => lessonStudentIds(l).includes(sid) && overlaps(l.time, time));
+    return teacherConflict || studentConflict;
+  });
+}
+// 统一冲突提示：明确写出冲突日期、时间、老师与已有班级
+function conflictToastMsg(hit, teacherId) {
+  const hitCourse = data.courses.find(c => c.id === hit.courseId);
+  const hitName = hitCourse?.name || lessonDisplayName(hit);
+  if (hit.teacherId === teacherId) {
+    return `时间冲突：${hit.date} ${weekdayLabel(hit.date)} ${hit.time}，${teacherName(hit.teacherId)} 已排「${hitName}」；同一时段不能再排另一节课，请调整时间或教室。`;
+  }
+  return `学生冲突：${hit.date} ${weekdayLabel(hit.date)} ${hit.time}，有学生已选「${hitName}」，请调整时间。`;
+}
+
+// 我的班级：点「排课」。若班级已有草稿课次（新建班级时录入的时间），直接确认落定；否则弹出追加排课表单
+window.openScheduleLesson = function(courseId) {
+  const course = data.courses.find(c => c.id === courseId);
+  if (!course) return toast('班级不存在');
+  const draft = data.lessons.find(l => l.courseId === courseId && !l.scheduled);
+  if (draft) {
+    const ruleLine = courseRuleText(course);
+    const recurring = (course.repeatMode === 'weekly' || course.repeatMode === 'count') ? generateRecurringLessons(course, draft) : [];
+    const willGenerate = recurring.length;
+    // 待落定的全部日期（首节 + 铺开节），逐节做老师/学生时间冲突校验
+    const plannedDates = [draft.date, ...recurring.map(x => x.date)];
+    const hit = plannedDates.map(d => findLessonConflict(course.teacherId, d, draft.time, courseId, draft.id, course.students)).find(Boolean);
+    if (hit) return toast(conflictToastMsg(hit, course.teacherId));
+    const confirmMsg = `确定为「${course.name}」排课吗？\n${draft.date} ${draft.time}｜${draft.room || '未填教室'}\n规则：${ruleLine}${willGenerate ? `\n将自动铺开 ${willGenerate} 节后续课次，一并进入我的课表、签到点名并同步到排课首页。` : '\n排课后进入我的课表、签到点名并同步到排课首页。'}`;
+    if (!confirm(confirmMsg)) return;
+    draft.scheduled = true;
+    draft.published = true;
+    draft.kind = 'template';
+    if (willGenerate) data.lessons.push(...recurring);
+    saveData(data); render(); toast(willGenerate ? `已排课并自动铺开 ${willGenerate} 节后续课次` : '已排课，已同步到排课首页');
+    return;
+  }
+  openModal(`排课 · ${course.name}`, `
+    <div class="field"><label>班级</label><input value="${course.name}（${teacherName(course.teacherId)}）" disabled /></div>
+    <div class="field"><label>上课日期</label><input id="sc-date" type="date" value="${new Date().toISOString().slice(0, 10)}" /></div>
+    <div class="field"><label>上课时间（滚轮选择，可精确到任意分钟）</label>
+      <div class="wheel-row"><span class="wheel-label">开始</span>${wheelTimeHtml('sc-start', '19:00')}<span class="wheel-label">至</span>${wheelTimeHtml('sc-end', '20:30')}</div>
+    </div>
+    <div class="field"><label>教室</label><input id="sc-room" placeholder="例如：A201" value="${course.room || ''}" /></div>
+    <button class="primary" onclick="saveScheduleLesson('${courseId}')">保存排课</button>`);
+};
+window.saveScheduleLesson = function(courseId) {
+  const course = data.courses.find(c => c.id === courseId);
+  if (!course) return toast('班级不存在');
+  const date = $('#sc-date').value;
+  const start = readWheelTime('sc-start');
+  const end = readWheelTime('sc-end');
+  const room = $('#sc-room').value.trim() || course.room || 'A201';
+  if (!date || !start || !end) return toast('请填写日期和上课时间');
+  if (start >= end) return toast('结束时间需晚于开始时间');
+  const time = `${start}-${end}`;
+  const conflict = findLessonConflict(course.teacherId, date, time, courseId, null);
+  if (conflict) return toast(conflictToastMsg(conflict, course.teacherId));
+  data.lessons.push({ id: 'l' + Date.now(), courseId, teacherId: course.teacherId, title: course.name, date, time, room, status: 'scheduled', repeat: 'once', attendance: {}, published: true, scheduled: true });
+  saveData(data); closeModal(); render(); toast('已排课，已同步到排课首页，可在签到点名中看到这节课');
+};
+
+// 加一节额外课：可为本班加一节不在每周重复课表内的课（场景A，自动带出本班学生），
+// 也可现场新建中途插班生并归入本班名单（场景B）。授课老师固定为当前老师本人；保存后自动进课表并可签到点名。
+// 编辑某一节加课：复用加课弹窗，预填该节信息，保存时更新（整组铺开节同步改时间/教室）
+// 加课表单：editLesson 传入已存在课次用于回填，否则为空表单；presetCourseId 为预选班级
+window.openExtraLesson = function(editLesson, presetCourseId) {
+  const l = editLesson || null;
+  const myCourses = data.courses.filter(c => c.teacherId === currentTeacherId);
+  const courseOptions = ['<option value="">不关联班级（单独点名这一节）</option>']
+    .concat(myCourses.map(c => `<option value="${c.id}" ${l && l.courseId === c.id ? 'selected' : ''}>${c.name}（${(c.students || []).length} 名学生）</option>`))
+    .join('');
+  const existing = data.students.map(s => `<label class="pick-row"><input type="checkbox" value="${s.id}" data-ex-student ${l && (l.studentIds || []).includes(s.id) ? 'checked' : ''}><span class="pick-name">${s.name}</span></label>`).join('');
+  const [es, ee] = (l?.time || '19:00-20:30').split('-');
+  const defStartDate = l?.date || new Date().toISOString().slice(0, 10);
+  const placeholderTitle = l?.title || `例如：${data.courses.find(c=>c.id===presetCourseId)?.name || '本班'} 额外加一节复习`;
+  const repeatMode = l?.repeatMode || 'once';
+  const saveBtn = l ? `saveExtraLesson('${l.id}')` : 'saveExtraLesson()';
+  openModal(l ? '编辑加课' : '加一节额外课', `
+    <div class="field"><label>授课老师</label><div class="readonly-line">${teacherName(currentTeacherId)}（当前老师本人授课）</div></div>
+    <div class="field"><label>所属班级（选已有班自动带出该班学生；也可不关联单独点名）</label>
+      <select id="ex-course" onchange="syncExCourseStudents()">${courseOptions}</select>
+    </div>
+    <div class="field"><label>课程标题</label><input id="ex-name" value="${l?.title || ''}" placeholder="${placeholderTitle}" /></div>
+    <div class="field"><label>重复方式</label><select id="ex-repeatMode" onchange="toggleExRepeatMode()">
+      <option value="once" ${repeatMode === 'once' ? 'selected' : ''}>单次（只上这一次）</option>
+      <option value="weekly" ${repeatMode === 'weekly' ? 'selected' : ''}>每周重复（到截止日自动停）</option>
+      <option value="count" ${repeatMode === 'count' ? 'selected' : ''}>按次上课（上满指定次数自动停）</option>
+    </select></div>
+    <div class="field"><label>${l ? '上课日期' : '首次上课日期'}</label><input id="ex-date" type="date" value="${defStartDate}" /></div>
+    <div class="field"><label>上课时间（滚轮选择，可精确到任意分钟）</label>
+      <div class="wheel-row"><span class="wheel-label">开始</span>${wheelTimeHtml('ex-start', es || '19:00')}<span class="wheel-label">至</span>${wheelTimeHtml('ex-end', ee || '20:30')}</div>
+    </div>
+    <div class="field" id="ex-endDateBox" style="display:${repeatMode === 'weekly' ? 'block' : 'none'}"><label>结课截止日期（每周重复到此日为止）</label><input id="ex-endDate" type="date" value="${l?.endDate || ''}" /></div>
+    <div class="field" id="ex-totalBox" style="display:${repeatMode === 'count' ? 'block' : 'none'}"><label>总上课次数（上满此次数自动停）</label><input id="ex-total" type="number" min="1" value="${l?.totalSessions || 20}" /></div>
+    <div class="field"><label>教室</label><input id="ex-room" placeholder="例如：A201" value="${l?.room || ''}" /></div>
+    <div class="field"><label>本节学生（选班级已自动带出，可再增减；中途插班生可现场新建）</label><div id="ex-students" class="pick-list">${existing}</div><button class="small-btn" type="button" onclick="addExStudentRow()">＋ 新建学生（插班生）</button></div>
+    <button class="primary" onclick="${saveBtn}">${l ? '保存修改' : '保存（自动进课表并可签到点名）'}</button>`);
+  toggleExRepeatMode();
+  if (!l && presetCourseId) {
+    $('#ex-course').value = presetCourseId;
+    syncExCourseStudents();
+  }
+};
+window.editExtraLesson = function(lessonId) {
+  const l = data.lessons.find(x => x.id === lessonId);
+  if (!l) return toast('加课不存在');
+  openExtraLesson(l);
+};
+// 选已有班级时自动勾选该班学生（场景 A：本班学生加一节额外课时）
+window.syncExCourseStudents = function() {
+  const cid = $('#ex-course')?.value;
+  const course = data.courses.find(c => c.id === cid);
+  const members = course ? (course.students || []) : [];
+  document.querySelectorAll('#ex-students input[data-ex-student]').forEach(cb => {
+    cb.checked = members.includes(cb.value);
+  });
+};
+window.saveExtraLesson = function(editLessonId) {
+  const name = $('#ex-name').value.trim();
+  const courseId = $('#ex-course')?.value || '';
+  const date = $('#ex-date').value;
+  const start = readWheelTime('ex-start');
+  const end = readWheelTime('ex-end');
+  const repeatMode = $('#ex-repeatMode').value; // once | weekly | count
+  const endDate = $('#ex-endDate')?.value || '';
+  const totalSessions = parseInt($('#ex-total')?.value || '0', 10);
+  const room = $('#ex-room').value.trim() || 'A201';
+  if (!name || !date || !start || !end) return toast('请填写课程标题、首次上课日期和上课时间');
+  if (start >= end) return toast('结束时间需晚于开始时间');
+  if (repeatMode === 'weekly' && !endDate) return toast('每周重复请填写结课截止日期');
+  if (repeatMode === 'weekly' && endDate < date) return toast('结课截止日期不能早于首次上课日期');
+  if (repeatMode === 'count' && (!totalSessions || totalSessions < 1)) return toast('按次上课请填写至少 1 次的总次数');
+  const time = `${start}-${end}`;
+  const picked = [...document.querySelectorAll('#ex-students input[data-ex-student]:checked')].map(i => i.value);
+  const freshNames = [...document.querySelectorAll('#ex-students .ex-new-student-name')].map(i => i.value.trim()).filter(Boolean);
+  const freshIds = freshNames.map(n => {
+    const sid = 's' + Date.now() + Math.floor(Math.random() * 1000);
+    data.students.push(createStudent(n, { id: sid }));
+    return sid;
+  });
+  const studentIds = [...picked, ...freshIds];
+  if (!studentIds.length) return toast('请至少勾选或新建一名学生');
+  // 场景 B：中途插班生——若关联了班级，现场新建的学生归入该班正式名单
+  const course = data.courses.find(c => c.id === courseId);
+  if (course) {
+    freshIds.forEach(sid => { if (!course.students.includes(sid)) course.students.push(sid); });
+  }
+  const teacherId = currentTeacherId;
+  const editing = editLessonId ? data.lessons.find(x => x.id === editLessonId) : null;
+  const oldGroupKey = editing?.groupKey || '';
+  const groupKey = editing ? oldGroupKey : ('g' + Date.now()); // 编辑保留原组键，新增才生成新组键
+  const conflict = findLessonConflict(teacherId, date, time, '', editLessonId || null, studentIds, oldGroupKey);
+  if (conflict) return toast(conflictToastMsg(conflict, teacherId));
+  const repeat = repeatMode === 'weekly' ? 'weekly' : 'once';
+  const base = {
+    id: editing ? editing.id : ('l' + Date.now()), courseId, teacherId, title: name,
+    date, time, room, status: 'scheduled', repeat, attendance: editing?.attendance || {},
+    published: true, scheduled: true, kind: 'extra', studentIds, creatorId: currentTeacherId,
+    repeatMode, endDate: repeatMode === 'weekly' ? endDate : '',
+    totalSessions: repeatMode === 'count' ? totalSessions : null, isBase: true, groupKey
+  };
+  // 编辑：先移除旧组全部节，再按新规则重建；新增：直接 push
+  if (editing) {
+    data.lessons = data.lessons.filter(x => x.groupKey !== oldGroupKey);
+  }
+  data.lessons.push(base);
+  // 每周重复 / 按次：按规则铺开后续课次（首节已保存，后续逐周生成）
+  const extraRecurring = (rule, baseLesson) => {
+    const out = [];
+    if (rule.repeatMode === 'weekly') {
+      let d = addDays(baseLesson.date, 7);
+      while (rule.endDate && d <= rule.endDate) {
+        out.push({ ...baseLesson, id: 'l' + Date.now() + Math.floor(Math.random() * 100000), date: d, repeat: 'weekly', kind: 'extra', isBase: false, groupKey });
+        d = addDays(d, 7);
+      }
+    } else if (rule.repeatMode === 'count') {
+      for (let i = 1; i < (rule.totalSessions || 1); i++) {
+        out.push({ ...baseLesson, id: 'l' + Date.now() + Math.floor(Math.random() * 100000), date: addDays(baseLesson.date, 7 * i), repeat: 'weekly', kind: 'extra', isBase: false, groupKey });
+      }
+    }
+    return out;
+  };
+  extraRecurring({ repeatMode, endDate, totalSessions }, base).forEach(l => data.lessons.push(l));
+  saveData(data); closeModal(); render(); toast(editing ? '加课已修改' : '额外课已添加，已进入我的课表并可签到点名');
+};
+
+// 重置数据：只清空当前登录老师本人的班级、课次、考勤与通知，其他老师的数据保留。
+// 先弹确认提醒，再走验证码校验（无真实短信通道，验证码以弹窗本地模拟下发）
+let resetSmsCode = '';
+window.confirmResetDemo = function() {
+  resetSmsCode = String(Math.floor(100000 + Math.random() * 900000));
+  const t = data.teachers.find(x => x.id === currentTeacherId);
+  const phoneLine = t?.phone ? `（已发送至 ${t.phone}）` : '';
+  openModal('确认重置本人数据', `
+    <div class="field" style="color:#c0392b;font-weight:600">⚠ 此操作将清空你本人的班级、课次、考勤与上课通知，其他老师的数据会保留，且不可恢复。${phoneLine}</div>
+    <div class="field"><label>短信验证码（本地模拟下发）</label><div class="stat-note" style="margin-bottom:8px">本次验证码：<strong style="font-size:18px;letter-spacing:2px">${resetSmsCode}</strong></div><input id="resetSmsInput" type="text" inputmode="numeric" maxlength="6" placeholder="请输入 6 位验证码" autocomplete="off" /></div>
+    <div class="mini-actions"><button class="primary" onclick="doResetDemo()">确认重置</button><button class="ghost" data-close>取消</button></div>`);
+  const inp = $('#resetSmsInput');
+  setTimeout(() => { inp?.focus(); }, 60);
+  inp?.addEventListener('keydown', e => { if (e.key === 'Enter') doResetDemo(); });
+};
+window.doResetDemo = function() {
+  const val = ($('#resetSmsInput')?.value || '').trim();
+  if (val !== resetSmsCode) { toast('验证码不正确，请重试'); return; }
+  const me = currentTeacherId;
+  // 本人名下的班级
+  const myCourseIds = new Set(data.courses.filter(c => c.teacherId === me).map(c => c.id));
+  // 删除本人班级
+  data.courses = data.courses.filter(c => c.teacherId !== me);
+  // 删除本人授课/本人创建的课次，以及本人班级下的所有课次（上课通知按课表实时生成，删课次即消失）
+  data.lessons = data.lessons.filter(l => !isMineLesson(l, me));
+  // 只被本人班级/课次引用的学生一并删除；仍被其他老师引用的学生保留
+  const usedByOthers = new Set();
+  data.courses.forEach(c => (c.students || []).forEach(sid => usedByOthers.add(sid)));
+  data.lessons.forEach(l => (l.studentIds || []).forEach(sid => usedByOthers.add(sid)));
+  data.students = data.students.filter(s => usedByOthers.has(s.id));
+  saveData(data);
+  // 本人已被清空，退出到登录层
+  loggedIn = false; currentTeacherId = ''; saveLogin();
+  closeModal(); $('#appShell').style.display = 'none'; $('#loginScreen').style.display = 'flex'; renderLogin();
+  toast('本人数据已重置，其他老师数据已保留');
+};
+$('#resetDemo').addEventListener('click', () => {
+  if (!confirm('确定要重置本人数据吗？\n\n将清空你本人的班级、课次、考勤与上课通知，其他老师的数据会保留，且不可恢复。')) return;
+  window.confirmResetDemo();
+});
+
+// 启动：先连云端拉取最新，再尝试恢复上次选择的老师；未选则停在登录层
+(function init() {
+  initCloud();
+  // 记录本会话启动时的本地快照，供云端为空时区分「本次改动」与「残留旧缓存」
+  sessionBaselineJson = (function () { try { return localStorage.getItem(STORAGE_KEY) || ''; } catch (e) { return ''; } })();
+  let saved = '';
+  try { saved = localStorage.getItem(LOGIN_KEY) || ''; } catch (e) {}
+  const t = data.teachers.find(x => x.id === saved);
+  if (t) {
+    currentTeacherId = t.id;
+    loggedIn = true;
+    enterApp();
+  } else {
+    currentTeacherId = data.teachers[0]?.id || '';
+    renderLogin();
+  }
+  // 云端拉取完成后，若云端更新则自动刷新界面
+  pullCloud();
+})();

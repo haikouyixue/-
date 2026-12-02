@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate" />
+  <meta http-equiv="Pragma" content="no-cache" />
+  <meta http-equiv="Expires" content="0" />
+  <title>海口易学课时管理</title>
+  <link rel="stylesheet" href="styles.css?v=42" />
+</head>
+<body>
+  <div class="app-shell" id="appShell" style="display:none">
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-mark">海</div>
+        <div>
+          <strong>海口易学</strong>
+          <span>课时管理系统</span>
+        </div>
+      </div>
+      <div class="role-switch">
+        <label>当前老师</label>
+        <div id="teacherSelect" class="readonly-line"></div>
+      </div>
+      <nav class="nav" id="nav"></nav>
+    </aside>
+
+    <main class="main">
+      <header class="topbar">
+        <div>
+          <p class="eyebrow" id="roleEyebrow">老师工作台</p>
+          <h1 id="pageTitle">排课首页</h1>
+        </div>
+        <div class="topbar-actions">
+          <span id="syncBadge" class="sync-badge" title="云端同步状态">云端未连接</span>
+          <button class="ghost" id="resetDemo">重置数据</button>
+          <button class="ghost" id="switchTeacher">切换老师</button>
+          <button class="primary" id="primaryAction">新建排课</button>
+        </div>
+      </header>
+      <section id="content" class="content"></section>
+    </main>
+  </div>
+
+  <!-- 打开先选老师：未选择前不进入工作台 -->
+  <div class="login-screen" id="loginScreen">
+    <div class="login-card">
+      <div class="login-brand">
+        <div class="brand-mark">海</div>
+        <div>
+          <strong>海口易学</strong>
+          <span>老师工作台</span>
+        </div>
+      </div>
+      <h2>请选择你的老师身份</h2>
+      <p class="login-sub">选择后进入本人工作台；排课首页全员共享，我的班级/我的课表/签到/台账只显示你自己的内容。</p>
+      <div id="loginTeacherList" class="login-list"></div>
+      <div class="login-empty" id="loginEmpty" style="display:none">
+        <p>还没有老师。请先录入第一位老师。</p>
+      </div>
+      <div class="field" style="margin-top:18px">
+        <label>新增老师（填写信息与口令，点完成）</label>
+        <div class="login-add-row">
+          <input id="loginNewName" placeholder="老师姓名，如：林老师" />
+          <input id="loginNewPasscode" placeholder="登录口令（选填，如 1234）" type="password" />
+          <input id="loginNewPasscode2" placeholder="再次输入口令" type="password" />
+          <button class="primary" id="loginAddTeacher">完成</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="modal-hidden" id="modal" aria-hidden="true">
+    <div class="modal-backdrop" data-close></div>
+    <div class="modal-card">
+      <div class="modal-head">
+        <h2 id="modalTitle">操作</h2>
+        <button class="icon-btn" data-close>×</button>
+      </div>
+      <div id="modalBody" class="modal-body"></div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast" role="status"></div>
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/dist/umd/supabase.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js"></script>
+  <script src="app.js?v=42"></script>
+</body>
+</html>
