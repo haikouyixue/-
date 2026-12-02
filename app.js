@@ -616,6 +616,14 @@ function blockColor(courseId) {
   for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) >>> 0;
   return BLOCK_COLORS[h % BLOCK_COLORS.length];
 }
+// 周视图：不同班级的班级名用不同颜色字区分（淡底深字，不刺眼）
+const NAME_COLORS = ['#2563eb', '#16a34a', '#9333ea', '#ea580c', '#0891b2', '#db2777', '#65a30d', '#4f46e5'];
+function courseNameColor(courseId) {
+  let h = 0;
+  const s = String(courseId || 'x');
+  for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) >>> 0;
+  return NAME_COLORS[h % NAME_COLORS.length];
+}
 // 课次开始时间落在哪个固定节次（按开始时刻归属；跨节次取开始节）
 function periodIndexOf(timeStr) {
   if (!timeStr) return -1;
@@ -672,7 +680,10 @@ function periodBlock(l, showSync) {
       <div class="pb-actions"><button class="small-btn" onclick="event.stopPropagation();restoreSkippedLesson('${l.id}')">恢复本节</button></div>
     </div>`;
   }
-  const color = blockColor(l.courseId || l.id);
+  // 本人课淡蓝底、其他老师课淡灰底，都降饱和；班级名用彩色字区分
+  const mine = isMineLesson(l);
+  const bg = mine ? '#e8f0fe' : '#eef0f3';
+  const nameColor = courseNameColor(l.courseId || l.id);
   const name = lessonDisplayName(l);
   const syncBtn = showSync
     ? (l.published
@@ -691,8 +702,8 @@ function periodBlock(l, showSync) {
     <button class="small-btn" onclick="event.stopPropagation();openRescheduleLesson('${l.id}')">本节调课</button>
     <button class="small-btn warn" onclick="event.stopPropagation();skipLesson('${l.id}')">本节停课</button>
   </div>` : '';
-  return `<div class="pg-block" style="background:${color}">
-    <div class="pb-name">${name}</div>
+  return `<div class="pg-block tinted ${mine ? 'mine' : 'other'}" style="background:${bg}">
+    <div class="pb-name" style="color:${nameColor}">${name}</div>
     ${subLine}
     ${actLine}
   </div>`;
@@ -871,36 +882,31 @@ function studentWeekPanel(dates, scopeTeacherId) {
   // 按学生分组：同一学生本周多节课合并显示；同学同班同时段的重复节合并为「每周X」
   const byStudent = {};
   rows.forEach(r => { (byStudent[r.sid] = byStudent[r.sid] || []).push(r); });
-  const listHtml = Object.keys(byStudent).map(sid => {
+  // 展开成表格行：每个学生的每个课次组合一行；同一组合出现多次（周期重复）→ 每周X，单次 → 周X
+  const tableRows = [];
+  Object.keys(byStudent).forEach(sid => {
     const items = byStudent[sid].sort((a, b) => a.date.localeCompare(b.date) || a.time.localeCompare(b.time));
     const name = items[0].name;
-    // 按 科目+班级+时段 合并：同一组合出现多次（周期重复）→ 每周X，单次 → 周X
     const groups = {};
     items.forEach(r => {
       const key = `${r.subject}｜${r.course}｜${r.time}`;
       (groups[key] = groups[key] || []).push(r);
     });
-    const segs = Object.values(groups).map(g => {
+    Object.values(groups).forEach(g => {
       const first = g[0];
       const repeat = g.length > 1 ? '每周' : '';
-      return { subject: first.subject, weekday: repeat + first.weekday, time: first.time, course: first.course, teacher: first.teacher };
+      tableRows.push({ name, course: first.course, weekday: repeat + first.weekday, time: first.time });
     });
-    // 项12：与首页排课一致的卡片格式，每张卡片显示 班级｜老师，时段与星期作副行
-    const segCards = segs.map(s => `
-      <div class="sw-card" data-name="${name}">
-        <div class="sw-card-main"><span class="sw-card-name">${s.course}</span><span class="sw-card-sub">${s.teacher}</span></div>
-        <div class="sw-card-meta">${s.weekday} ${s.time}</div>
-      </div>`).join('');
-    return `<div class="stu-week-card" data-name="${name}">
-      <div class="stu-week-name">${name}</div>
-      <div class="sw-card-grid">${segCards}</div>
-    </div>`;
-  }).join('');
+  });
+  tableRows.sort((a, b) => a.name.localeCompare(b.name, 'zh') || a.weekday.localeCompare(b.weekday, 'zh') || a.time.localeCompare(b.time));
+  const bodyRows = tableRows.map(r =>
+    `<tr class="sw-row" data-name="${r.name}"><td><strong>${r.name}</strong></td><td>${r.course}</td><td>${r.weekday}</td><td>${r.time}</td></tr>`
+  ).join('');
   const panelId = scopeTeacherId ? 'stuWeekSearchMine' : 'stuWeekSearchAll';
   return `<div class="card stu-week-panel">
     <div class="section-head"><h3>本周学生上课情况</h3><span class="badge blue">${Object.keys(byStudent).length} 名学生</span></div>
     <div class="stu-week-toolbar"><input type="search" id="${panelId}" placeholder="输入学生姓名筛选" /></div>
-    <div class="stu-week-list">${listHtml || '<div class="empty small">本周暂无已排课学生</div>'}</div>
+    <div class="table-wrap stu-week-table"><table><thead><tr><th>学生</th><th>班级</th><th>星期</th><th>时间</th></tr></thead><tbody>${bodyRows || '<tr><td colspan="4" class="empty small">本周暂无已排课学生</td></tr>'}</tbody></table></div>
   </div>`;
 }
 
@@ -909,7 +915,7 @@ window.bindStudentWeekFilter = function(inputId) {
   if (!input) return;
   input.addEventListener('input', () => {
     const kw = input.value.trim().toLowerCase();
-    document.querySelectorAll('.stu-week-card').forEach(row => {
+    document.querySelectorAll('tr.sw-row[data-name]').forEach(row => {
       const name = (row.dataset.name || '').toLowerCase();
       row.style.display = (!kw || name.includes(kw)) ? '' : 'none';
     });
@@ -2305,7 +2311,7 @@ window.openClassForm = function(courseId) {
   const editingLesson = editing ? data.lessons.find(l => l.courseId === editing.id) : null;
   const defStart = editingLesson ? editingLesson.time.split('-')[0] : '19:00';
   const defEnd = editingLesson ? editingLesson.time.split('-')[1] : '20:30';
-  const existing = data.students.map(s => `<option value="${s.id}" ${editing && editing.students.includes(s.id) ? 'selected' : ''}>${s.name}${s.gender ? '（' + s.gender + '）' : ''}</option>`).join('');
+  const existing = data.students.map(s => `<label class="pick-row"><input type="checkbox" data-student value="${s.id}" ${editing && editing.students.includes(s.id) ? 'checked' : ''}><span class="pick-name">${s.name}</span>${s.gender ? `<span class="pick-sub">${s.gender}</span>` : ''}</label>`).join('');
   const mode = editing?.repeatMode || 'once';
   // 旧规则编辑时转成 weekly + 勾选星期；新班级默认单次
   const defWeekdays = editing ? legacyWeekdays(editing) : [];
@@ -2330,7 +2336,10 @@ window.openClassForm = function(courseId) {
     </div>
     <div class="field" id="tc-endDateBox" style="display:${mode === 'weekly' ? 'block' : 'none'}"><label>结课截止日期（重复到此日为止）</label><input id="tc-endDate" type="date" value="${defEndDate}" /></div>
     <div class="field"><label>教室</label><select id="tc-room">${roomOptions(editing ? (editing.room || '') : '')}</select></div>
-    <div class="field"><label>班级学生（按住 Ctrl / Cmd 可多选；也可现场新建）</label><select id="tc-students" class="student-multi" multiple size="6">${existing}</select><button class="small-btn" type="button" onclick="addTcStudentRow()">＋ 新建学生</button></div>
+    <div class="field"><label>班级学生（勾选本班学生）</label>
+      <div class="pick-toolbar"><input type="search" id="tc-student-search" placeholder="搜索学生姓名" oninput="filterPickList('tc')" /><button class="small-btn" type="button" onclick="addTcStudentRow()">＋ 新建学生</button></div>
+      <div id="tc-students" class="pick-list">${existing}</div>
+    </div>
     <button class="primary" onclick="saveTeacherClass('${courseId || ''}')">保存班级信息（暂不排课）</button>`);
   toggleRepeatMode();
 };
@@ -2364,6 +2373,14 @@ window.addStudentRow = function(prefix, cls) {
 };
 window.addTcStudentRow = function() { addStudentRow('tc', 'tc-new-student'); };
 window.addExStudentRow = function() { addStudentRow('ex'); };
+// 学生勾选列表的姓名搜索过滤（班级表单 tc / 加课表单 ex 共用）
+window.filterPickList = function(prefix) {
+  const kw = document.getElementById(`${prefix}-student-search`)?.value.trim().toLowerCase();
+  document.querySelectorAll(`#${prefix}-students .pick-row`).forEach(row => {
+    const txt = row.textContent.toLowerCase();
+    row.style.display = (!kw || txt.includes(kw)) ? '' : 'none';
+  });
+};
 window.saveTeacherClass = function(courseId) {
   const name = $('#tc-name').value.trim();
   const teacherId = currentTeacherId;
@@ -2382,8 +2399,8 @@ window.saveTeacherClass = function(courseId) {
   if (needsEnd && endDate < date) return toast('结课截止日期不能早于首次上课日期');
   const time = `${start}-${end}`;
   const repeat = repeatMode === 'weekly' ? 'weekly' : 'once';
-  const picked = [...document.querySelectorAll('#tc-students option:checked')].map(i => i.value);
-  const freshRows = [...document.querySelectorAll('#tc-students .tc-new-student')]
+  const picked = [...document.querySelectorAll('#tc-students input[data-student]:checked')].map(i => i.value);
+  const freshRows = [...document.querySelectorAll('.tc-new-student')]
     .map(row => ({ name: row.querySelector('.tc-new-student-name')?.value.trim(), firstDate: row.querySelector('.tc-new-student-date')?.value || '' }))
     .filter(r => r.name);
   const freshIds = freshRows.map(r => {
@@ -2679,7 +2696,10 @@ window.openExtraLesson = function(editLesson, presetCourseId) {
     </div>
     <div class="field" id="ex-endDateBox" style="display:${repeatMode === 'weekly' ? 'block' : 'none'}"><label>结课截止日期（重复到此日为止）</label><input id="ex-endDate" type="date" value="${l?.endDate || ''}" /></div>
     <div class="field"><label>教室</label><select id="ex-room">${roomOptions(l?.room || '')}</select></div>
-    <div class="field"><label>本节学生（选班级已自动带出，可再增减；中途插班生可现场新建）</label><div id="ex-students" class="pick-list">${existing}</div><button class="small-btn" type="button" onclick="addExStudentRow()">＋ 新建学生（插班生）</button></div>
+    <div class="field"><label>本节学生（勾选参加本节的学生）</label>
+      <div class="pick-toolbar"><input type="search" id="ex-student-search" placeholder="搜索学生姓名" oninput="filterPickList('ex')" /><button class="small-btn" type="button" onclick="addExStudentRow()">＋ 新建学生（插班生）</button></div>
+      <div id="ex-students" class="pick-list">${existing}</div>
+    </div>
     <button class="primary" onclick="${saveBtn}">${l ? '保存修改' : '保存（自动进课表并可签到点名）'}</button>`);
   toggleExRepeatMode();
   if (!l && presetCourseId) {
@@ -2721,7 +2741,7 @@ window.saveExtraLesson = function(editLessonId) {
   if (exNeedsEnd && endDate < date) return toast('结课截止日期不能早于首次上课日期');
   const time = `${start}-${end}`;
   const picked = [...document.querySelectorAll('#ex-students input[data-ex-student]:checked')].map(i => i.value);
-  const freshNames = [...document.querySelectorAll('#ex-students .ex-new-student-name')].map(i => i.value.trim()).filter(Boolean);
+  const freshNames = [...document.querySelectorAll('.ex-new-student-name')].map(i => i.value.trim()).filter(Boolean);
   const freshIds = freshNames.map(n => {
     const sid = 's' + Date.now() + Math.floor(Math.random() * 1000);
     data.students.push(createStudent(n, { id: sid }));
