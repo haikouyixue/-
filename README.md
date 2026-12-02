@@ -141,6 +141,6 @@ const SUPABASE_ANON_KEY = 'eyJxxxxxxxx...';
 python3 -m http.server 8765 --directory /home/user/Doubao/chats/38457239928102914
 ```
 
-访问 `http://127.0.0.1:8765/index.html?v=45`（带版本号可绕过浏览器缓存）。
+访问 `http://127.0.0.1:8765/index.html?v=46`（带版本号可绕过浏览器缓存）。
 
 当前为浏览器本地演示，正式使用还需要账号权限、云端数据库、学校日历解析和真实通知通道。"导入学校日历自动排课"为保留的扩展入口，尚未实现。
