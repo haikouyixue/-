@@ -331,6 +331,8 @@ let pageMonthCursor = new Date().toISOString().slice(0, 7);
 let pageYearCursor = new Date().getFullYear();
 // 签到点名页签：pending=待点名课程 | done=已点名课程
 let attendanceTab = 'pending';
+// 我的班级页签：unscheduled=未排课班级 | scheduled=已排课班级 | finished=已上完班级
+let classesTab = 'scheduled';
 // 我的课表汇总区选中的班级（空=全部班级）
 let summaryCourseId = '';
 let detailTarget = null;
@@ -1010,13 +1012,23 @@ function myClasses() {
     return first ? `${first.date} ${first.time}` : '9999-12-31 23:59';
   };
   const byTime = (a, b) => sortKey(a).localeCompare(sortKey(b));
-  const unscheduled = mine.filter(c => lessonsOf(c).every(l => !l.scheduled)).sort(byTime);
-  const scheduled = mine.filter(c => lessonsOf(c).some(l => l.scheduled)).sort(byTime);
+  // 应上节：已落定、未停课、非额外课（调课后的实际节仍是同一条 lesson，计入判定）
+  const dueLessons = c => lessonsOf(c).filter(l => l.scheduled && !l.skipped && l.kind !== 'extra');
+  // 已上完：存在应上节，且全部完成点名（含调课改期后的实际节）
+  const isFinished = c => { const due = dueLessons(c); return due.length > 0 && due.every(l => l.status === 'completed'); };
+  const unscheduled = mine.filter(c => dueLessons(c).length === 0).sort(byTime);
+  const finished = mine.filter(c => isFinished(c)).sort(byTime);
+  const scheduled = mine.filter(c => dueLessons(c).length > 0 && !isFinished(c)).sort(byTime);
 
   // 单张班级卡片：标题行（勾选方块 + 班名 + 老师科目 + 学生名单 + 展开箭头），展开后分「课次安排」「加时课」
   const renderCard = (c, idx) => {
     const lessons = lessonsOf(c);
-    const stuNames = c.students.map(studentName).join('、') || '未分配';
+    // 学生名单：有首次上课日期的附「首次 YYYY-MM-DD」，老学生无该字段则只显示姓名
+    const stuNames = c.students.map(sid => {
+      const s = data.students.find(x => x.id === sid);
+      const base = s?.name || sid;
+      return s?.firstDate ? `${base}（首次 ${s.firstDate}）` : base;
+    }).join('、') || '未分配';
     const scheduledLesson = lessons.find(l => l.scheduled);
     // 默认折叠：只有用户点过展开（classCollapsed[c.id] === false）才展开
     const expanded = classCollapsed[c.id] === false;
@@ -1150,11 +1162,26 @@ function myClasses() {
     ${list.length
       ? `<div class="class-list">${list.map((c, i) => renderCard(c, i)).join('')}</div>`
       : `<div class="empty small">${emptyText}</div>`}`;
-  html += renderGroup('未排课班级', unscheduled, '暂无未排课班级，可点上方「新建班级」或在已排课班级继续加课。');
-  html += renderGroup('已排课班级', scheduled, '暂无已排课班级，点未排课班级操作里的「排课」安排课程。');
+  // 分页切换：未排课 / 已排课 / 已上完，点哪个看哪个（参考签到点名待/已分页）
+  const classTabs = `
+    <div class="view-tabs" style="margin:10px 0 4px">
+      <button class="small-btn ${classesTab === 'unscheduled' ? 'active' : ''}" onclick="setClassesTab('unscheduled')">未排课班级（${unscheduled.length}）</button>
+      <button class="small-btn ${classesTab === 'scheduled' ? 'active' : ''}" onclick="setClassesTab('scheduled')">已排课班级（${scheduled.length}）</button>
+      <button class="small-btn ${classesTab === 'finished' ? 'active' : ''}" onclick="setClassesTab('finished')">已上完班级（${finished.length}）</button>
+    </div>`;
+  html += classTabs;
+  if (classesTab === 'unscheduled') {
+    html += renderGroup('未排课班级', unscheduled, '暂无未排课班级，可点上方「新建班级」或在已排课班级继续加课。');
+  } else if (classesTab === 'finished') {
+    html += renderGroup('已上完班级', finished, '暂无已上完班级：班级全部应上节完成点名后会自动归入这里。');
+  } else {
+    html += renderGroup('已排课班级', scheduled, '暂无已排课班级，点未排课班级操作里的「排课」安排课程。');
+  }
   html += `</div>`;
   content.innerHTML = html;
 }
+
+window.setClassesTab = function (t) { classesTab = t; render(); };
 
 // 我的课表：按当前周/月/年视图范围，统计各班级累计排课节数（已排除停课节）
 // 选班级后只看该班；空=全部班级合计，并附各班级节数排行
@@ -1224,6 +1251,9 @@ function mySchedule() {
     if (!isMineLesson(l)) return false;
     return true;
   });
+  // 汇总区选中某班级时，下方课表网格只显示该班相关排课；空=全部班级（含额外课）
+  const keyOf = l => (l.kind === 'extra' || !l.courseId) ? '__extra__' : l.courseId;
+  const displayMine = summaryCourseId ? mine.filter(l => keyOf(l) === summaryCourseId) : mine;
   const draftCount = mine.filter(l => !l.published && l.scheduled).length;
   const summaryHtml = scheduleSummaryHtml(mine);
   const viewTabs = `
@@ -1241,12 +1271,12 @@ function mySchedule() {
   let body = '';
   if (scheduleView === 'week') {
     const dates = weekDates(weekOffset);
-    body = renderPeriodGrid(dates, mine.filter(l => dates.includes(l.date)), true);
+    body = renderPeriodGrid(dates, displayMine.filter(l => dates.includes(l.date)), true);
     body += studentWeekPanel(dates, currentTeacherId);
   } else if (scheduleView === 'month') {
-    body = renderMonthView(mine);
+    body = renderMonthView(displayMine);
   } else {
-    body = renderYearView(mine);
+    body = renderYearView(displayMine);
   }
   // 已停课节（skipped）：单独列出，可恢复；不占用课表
   const skippedList = data.lessons.filter(l => l.skipped && l.scheduled && isMineLesson(l))
@@ -1274,7 +1304,11 @@ window.shiftMonth = function(delta) {
   render();
 };
 window.shiftYear = function(delta) { yearCursor = yearCursor + delta; render(); };
-function monthLabel() { return `${monthCursor}（${monthCursor.slice(0, 4)}年${Number(monthCursor.slice(5))}月）`; }
+// 月视图标题 / 汇总区间标签：只显示简洁中文「YYYY年M月」，避免 2026-12（2026年12月）重复
+function monthLabel() {
+  const [y, m] = monthCursor.split('-').map(Number);
+  return `${y}年${m}月`;
+}
 
 // 月视图：当月日期网格，每格列出当天课次
 function renderMonthView(mine) {
@@ -2307,7 +2341,11 @@ window.addStudentRow = function(prefix, cls) {
   if (!box) return;
   const row = document.createElement('div');
   row.className = `field ${cls || `${p}-new-student`}`;
-  row.innerHTML = `<label>新学生姓名</label><input class="${p}-new-student-name" placeholder="例如：王小明" />`;
+  // 新建班级（tc）的学生额外登记「本班级首次上课日期」，用于区分半路加入的学生；加课插班（ex）不加
+  const dateField = p === 'tc'
+    ? `<label>本班级首次上课日期（半路加入的学生填其第一次来上课的日期）</label><input class="tc-new-student-date" type="date" />`
+    : '';
+  row.innerHTML = `<label>新学生姓名</label><input class="${p}-new-student-name" placeholder="例如：王小明" />${dateField}`;
   // 学生容器可能是 select 多选，新行插到容器后面，避免塞进 select
   box.parentNode.insertBefore(row, box.nextSibling);
 };
@@ -2333,11 +2371,11 @@ window.saveTeacherClass = function(courseId) {
   const repeat = repeatMode === 'weekly' ? 'weekly' : 'once';
   const picked = [...document.querySelectorAll('#tc-students option:checked')].map(i => i.value);
   const freshRows = [...document.querySelectorAll('#tc-students .tc-new-student')]
-    .map(row => ({ name: row.querySelector('.tc-new-student-name')?.value.trim() }))
+    .map(row => ({ name: row.querySelector('.tc-new-student-name')?.value.trim(), firstDate: row.querySelector('.tc-new-student-date')?.value || '' }))
     .filter(r => r.name);
   const freshIds = freshRows.map(r => {
     const sid = 's' + Date.now() + Math.floor(Math.random() * 1000);
-    data.students.push(createStudent(r.name, { id: sid }));
+    data.students.push(createStudent(r.name, { id: sid, firstDate: r.firstDate }));
     return sid;
   });
   const studentIds = [...picked, ...freshIds];
