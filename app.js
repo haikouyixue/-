@@ -2298,6 +2298,17 @@ $('#resetDemo').addEventListener('click', () => {
   window.confirmResetDemo();
 });
 
+// 手动刷新同步：先把本机未上云的改动推上去，再拉云端最新合并进界面
+$('#refreshCloud')?.addEventListener('click', async () => {
+  if (!sbReady) return toast('云端未连接，无法刷新');
+  setSyncBadge('syncing', '同步中…');
+  // 先把当前本机数据推上云（内部会先拉云端合并，避免覆盖他人改动）
+  await pushCloud(JSON.stringify(data));
+  // 再拉云端最新，合并并刷新界面
+  await pullCloud();
+  toast('已刷新到云端最新');
+});
+
 // 共享口令门按钮与回车
 $('#gateEnter')?.addEventListener('click', submitGate);
 $('#gatePasscode')?.addEventListener('keydown', e => { if (e.key === 'Enter') submitGate(); });
