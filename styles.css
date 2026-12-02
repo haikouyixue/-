@@ -272,7 +272,7 @@ button.primary.danger:hover { background: #a93226; }
 .att-table td .ledger-row { white-space: normal; }
 .empty { padding: 34px; text-align: center; color: var(--muted); background: #eef1f8; border-radius: 16px; }
 .empty.small { padding: 16px; font-size: 12px; }
-.ledger-row { padding: 3px 0; font-size: 14px; }
+.ledger-row { padding: 3px 0; font-size: 15px; line-height: 1.6; }
 /* 年视图紧凑条目 */
 .year-row { display: flex; align-items: baseline; gap: 8px; padding: 5px 0; font-size: 12px; border-bottom: 1px dashed #eef2f7; }
 .year-row:last-child { border-bottom: none; }
@@ -718,7 +718,8 @@ tbody tr:hover { background: #eef1f8; }
 /* 导入预览表与上传文件框 */
 #importPreview .ledger-table { border: 1px solid var(--line); border-radius: 12px; overflow: hidden; }
 #importPreview table { min-width: 0; }
-#importPreview th, #importPreview td { font-size: 14.5px; padding: 11px 12px; white-space: nowrap; }
+#importPreview th { font-size: 14.5px; padding: 11px 12px; white-space: nowrap; }
+#importPreview td { font-size: 15px; padding: 11px 12px; white-space: nowrap; }
 #importFile { border: 1px dashed #c3ccd9; border-radius: 12px; padding: 14px; background: #eef1f8; color: var(--muted); }
 #importFile::file-selector-button {
   margin-right: 10px; border: 1px solid var(--line); background: #fff; color: var(--primary);
