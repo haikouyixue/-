@@ -177,23 +177,17 @@ button.primary.danger:hover { background: #a93226; }
   border-radius: 10px; padding: 8px 10px; color: #fff;
   box-shadow: inset 0 0 0 1px rgba(255,255,255,.18);
 }
-.pg-block .pb-name { font-size: 13px; font-weight: 700; line-height: 1.4; }
-.pg-block .pb-sub { font-size: 11px; opacity: .92; margin-top: 5px; display: flex; align-items: center; gap: 6px; flex-wrap: nowrap; white-space: nowrap; overflow: hidden; }
+.pg-block .pb-name { font-size: 13px; font-weight: 700; line-height: 1.4; white-space: normal; word-break: break-word; }
+.pg-block .pb-sub { font-size: 11px; opacity: .92; margin-top: 5px; display: flex; align-items: center; gap: 6px; flex-wrap: wrap; white-space: normal; overflow: visible; }
 .pg-block .pb-sep { opacity: .6; flex: 0 0 auto; }
 .pg-block .pb-room { margin-left: auto; flex: 0 0 auto; }
-.pg-block .pb-teacher { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.pg-block .pb-teacher { flex: 0 1 auto; min-width: 0; overflow: visible; }
 .pg-block .pb-sync button {
   border: 1px solid rgba(255,255,255,.55); background: rgba(255,255,255,.18); color: #fff;
   font-size: 11px; padding: 2px 9px; border-radius: 8px; cursor: pointer;
 }
 .pg-block .pb-sync button:hover { background: rgba(255,255,255,.3); }
-/* 周视图卡片底部单节操作按钮行（本节调课 / 本节停课） */
 .pg-block .pb-actions { margin-top: 6px; display: flex; gap: 6px; flex-wrap: wrap; }
-.pg-block .pb-actions .small-btn {
-  font-size: 11px; padding: 3px 9px; min-height: 0; border-radius: 8px;
-  background: rgba(255,255,255,.2); color: #fff; border-color: rgba(255,255,255,.45);
-}
-.pg-block .pb-actions .small-btn:hover { background: rgba(255,255,255,.35); color: #fff; }
 .small-btn.warn { color: #b45309; border-color: #fde68a; }
 .small-btn.warn:hover { background: #fef3c7; color: #b45309; }
 .pg-block.tinted { color: var(--text); border: 1px solid rgba(31,45,75,.08); }
@@ -205,8 +199,6 @@ button.primary.danger:hover { background: #a93226; }
 .pg-block.tinted.mine .pb-sub { color: #d6e0f7; font-weight: 600; }
 .pg-block.tinted.mine .pb-teacher, .pg-block.tinted.mine .pb-room { font-weight: 800; }
 .pg-block.tinted.mine .pb-sync button { border-color: rgba(255,255,255,.5); background: rgba(255,255,255,.16); color: #fff; }
-.pg-block.tinted.mine .pb-actions .small-btn { background: rgba(255,255,255,.16); color: #fff; border-color: rgba(255,255,255,.5); }
-.pg-block.tinted.mine .pb-actions .small-btn:hover { background: rgba(255,255,255,.28); color: #fff; }
 .pg-block.tinted.other .pb-name { font-weight: 600; }
 .pg-block.tinted.other .pb-teacher, .pg-block.tinted.other .pb-room { font-weight: 600; }
 /* 我的课表按班级分色：浅底深字，边框随底色略深 */
@@ -215,18 +207,10 @@ button.primary.danger:hover { background: #a93226; }
 .pg-block.tinted.tint .pb-sub { font-weight: 600; }
 .pg-block.tinted.tint .pb-teacher, .pg-block.tinted.tint .pb-room { font-weight: 700; }
 .pg-block.tinted.tint .pb-sync button { border-color: #c7d6f5; background: #fff; color: var(--primary); }
-.pg-block.tinted.tint .pb-actions .small-btn { background: #fff; color: var(--text); border-color: #d4dbe8; }
-.pg-block.tinted.tint .pb-actions .small-btn:hover { background: #f1f5f9; color: var(--text); }
 .pg-block.tinted .pb-sync button {
   border: 1px solid #c7d6f5; background: #fff; color: var(--primary);
 }
 .pg-block.tinted.other .pb-sync button { border-color: #d4dbe8; color: var(--muted); }
-.pg-block.tinted .pb-actions .small-btn {
-  background: #fff; color: var(--text); border-color: #d4dbe8;
-}
-.pg-block.tinted .pb-actions .small-btn:hover { background: #f1f5f9; color: var(--text); }
-.pg-block.tinted .pb-actions .small-btn.warn { color: #b45309; border-color: #fde68a; background: #fff; }
-.pg-block.tinted .pb-actions .small-btn.warn:hover { background: #fef3c7; color: #b45309; }
 /* 固定上课时段概览条 */
 .period-overview { margin-bottom: 16px; }
 .period-overview-list { display: flex; flex-wrap: wrap; gap: 10px; }
@@ -512,7 +496,15 @@ button.primary.danger:hover { background: #a93226; }
 .class-chev { flex: 0 0 auto; color: var(--muted); font-size: 18px; margin-top: 2px; }
 /* 标题行右侧：编辑 / 加课 / 排课 按钮组 */
 .class-head-actions { flex: 0 0 auto; display: flex; gap: 6px; flex-wrap: wrap; justify-content: flex-end; margin-top: 2px; }
-.class-head-actions .row-del { padding: 6px 12px; font-size: 13px; }
+.class-head-actions .row-del { padding: 6px 12px; font-size: 13px; border: 1px solid var(--line); background: #fff; border-radius: 10px; }
+.class-head-actions .row-del.danger.head-del { background: #fff; color: var(--danger); border-color: #f0c4c4; font-weight: 700; }
+.class-head-actions .row-del.danger.head-del:hover { background: var(--danger-soft); border-color: #e08e8e; color: var(--danger); }
+.class-head-actions .row-del.edit { border-color: #cbd5e1; color: #334155; }
+.class-head-actions .row-del.edit:hover { background: #f1f5f9; }
+.class-head-actions .row-del.success { border-color: #b7d7b0; color: #15803d; }
+.class-head-actions .row-del.success:hover { background: #eef7ec; }
+.class-head-actions .row-del.danger:not(.head-del) { border-color: #f0c4c4; color: var(--danger); }
+.class-head-actions .row-del.danger:not(.head-del):hover { background: var(--danger-soft); }
 .class-body { padding: 4px 20px 18px; border-top: 1px dashed var(--line); }
 .class-block { margin-top: 16px; }
 .class-block-title {

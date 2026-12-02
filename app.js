@@ -987,10 +987,10 @@ function periodBlock(l, showSync) {
   const mine = isMineLesson(l);
   let bg, nameColor, subColor;
   if (showSync && mine) {
-    // 我的课表：同班级同色，浅底 + 对应深色字，不同班底色/字色都不同
+    // 我的课表：白底 + 班级对应彩色标题字，副行用同色系深色；不同班靠标题字色区分
     const cid = (l.kind === 'extra' || !l.courseId) ? ('extra_' + (l.creatorId || '')) : l.courseId;
     const c = blockTheme(cid);
-    bg = c.bg;
+    bg = '#ffffff';
     nameColor = c.name;
     subColor = c.sub;
   } else {
@@ -1004,23 +1004,16 @@ function periodBlock(l, showSync) {
       ? `<button title="已同步，点击取消同步" onclick="event.stopPropagation();unsyncLesson('${l.id}')">已同步</button>`
       : `<button title="点同步到排课首页" onclick="event.stopPropagation();publishLesson('${l.id}')">未同步</button>`)
     : '';
-  // 块内只显「班级｜老师｜教室」，不再重复时间段；老师/教室同一行不换行
+  // 副行：已同步徽标 + 老师 + 教室，同一行；老师/教室完整显示不截断
   const teacherPart = teacherName(l.teacherId);
   const subBits = [];
   if (teacherPart) subBits.push(`<span class="pb-teacher">${teacherPart}</span>`);
   if (l.room) subBits.push(`<span class="pb-room">${l.room}</span>`);
   const subLine = `<div class="pb-sub" style="color:${subColor}">${syncBtn ? `<span class="pb-sync">${syncBtn}</span>` : ''}${subBits.join('<span class="pb-sep">｜</span>')}</div>`;
-  // 我的课表（showSync=true）里，未完成的已排课次可单节调课/停课；已点名的不动
-  const canAct = showSync && l.scheduled && l.status !== 'completed';
-  const actLine = canAct ? `<div class="pb-actions">
-    <button class="small-btn" onclick="event.stopPropagation();openRescheduleLesson('${l.id}')">本节调课</button>
-    <button class="small-btn warn" onclick="event.stopPropagation();skipLesson('${l.id}')">本节停课</button>
-  </div>` : '';
   const tinted = showSync && mine;
   return `<div class="pg-block tinted ${tinted ? 'tint' : (mine ? 'mine' : 'other')}" style="background:${bg}">
     <div class="pb-name" style="color:${nameColor}">${name}</div>
     ${subLine}
-    ${actLine}
   </div>`;
 }
 
@@ -1527,10 +1520,10 @@ function myClasses() {
       : '';
 
     // 常规课次行右侧「删除」= 删除整个班级（连带全部课次，保留学生档案）；加课行右侧「删除」= 只删这一节加课
-    const delClassBtn = `<button class="row-del danger" title="删除整个班级（含全部课次，保留学生档案）" onclick="event.stopPropagation();deleteClass('${c.id}')">删除</button>`;
+    const delClassBtn = `<button class="row-del danger head-del" title="删除整个班级（含全部课次，保留学生档案）" onclick="event.stopPropagation();deleteClass('${c.id}')">删除</button>`;
     const delExtraBtn = (lid) => `<button class="row-del" title="删除这一节加课" onclick="event.stopPropagation();deleteLessonRow('${lid}')">删除</button>`;
-    // 班级级按钮组（挂在第一条常规课次行右侧）：编辑、加课、排课/取消排课、同步/撤回
-    const classBtnGroup = `${editBtn}${extraBtn}${scheduleBtn}${syncBtn}`;
+    // 班级级按钮组（挂在头部操作区右侧）：编辑、加课、排课/取消排课、同步/撤回、删除
+    const classBtnGroup = `${editBtn}${extraBtn}${scheduleBtn}${syncBtn}${delClassBtn}`;
 
     // 单节状态标签：已排 / 已调整 / 已取消 / 已完成（仅单次班逐节显示时用）
     const statusTag = (l) => {
@@ -1539,36 +1532,6 @@ function myClasses() {
       if (l.overridden) return '<span class="lesson-tag" style="background:#fff4e5;color:#b26a00">已调整</span>';
       return '<span class="lesson-tag" style="background:var(--soft);color:var(--primary)">已排</span>';
     };
-
-    let regularRows = '';
-    if (!scheduledLesson && draft) {
-      // 未排课草稿：规则行仍在此显示（头部此时也有规则，但草稿需提示待排课状态）
-      regularRows = `
-        <div class="lesson-line regular">
-          <span class="lesson-when">${ruleText}</span>
-          <span class="lesson-tag" style="background:var(--soft);color:var(--primary)">待排课</span>
-          <span class="lesson-room">${draft.room || '未填'}</span>
-          <span class="lesson-actions">${delClassBtn}</span>
-        </div>`;
-    } else if (c.repeatMode === 'weekly' || c.repeatMode === 'count' || c.repeatMode === 'weekdays' || c.repeatMode === 'weekdaysSat' || c.repeatMode === 'daily') {
-      // 周期班：规则摘要（起止/星期/时间）已在卡片头部显示，此处不再重复列同一行；
-      // 教室信息与删除班级入口收进「课次安排」标题栏。
-      regularRows = `<div class="lesson-line regular compact"><span class="lesson-room-inline">教室：${(ruleBase && ruleBase.room) || '未填'}</span></div>`;
-    } else {
-      // 单次班（once）：排课落定后首节为 kind=template 且 scheduled=true，需与 standalone 一并显示，
-      // 否则课次安排区会因 standalone 排除 template 而空白。
-      const onceRows = standalone.concat(lessons.filter(l => l.scheduled && l.kind === 'template' && !standalone.includes(l)));
-      regularRows = onceRows.map((l, idx) => `
-        <div class="lesson-line regular">
-          <span class="lesson-when">${weekdayLabel(l.date)} ${l.date} ${l.time}</span>
-          <span class="lesson-room">${l.room || '未填'}</span>
-          <span class="lesson-actions">${idx === 0 ? delClassBtn : ''}</span>
-        </div>`).join('');
-    }
-    if (!regularRows) regularRows = '<div class="empty small">暂无常规课次，可点「加课」添加。</div>';
-    // 标题栏删除班级入口：周期班规则行已删、行内无删除按钮，故放标题栏；草稿/单次班行内已有删除按钮，此处留空避免重复
-    const isRecurring = c.repeatMode === 'weekly' || c.repeatMode === 'count' || c.repeatMode === 'weekdays' || c.repeatMode === 'weekdaysSat' || c.repeatMode === 'daily';
-    const classTitleDelBtn = isRecurring && scheduledLesson ? delClassBtn : '';
 
     const extraRows = extras.map(l => {
       // 加时课行：编辑(改这节/整组)、加课(本班再加一节)、取消排课(整组退出课表与点名)、删除(整组删)
@@ -1602,15 +1565,7 @@ function myClasses() {
         <div class="class-head-actions" onclick="event.stopPropagation()">${classBtnGroup}</div>
         <span class="class-chev">${chevron}</span>
       </div>
-      <div class="class-body" ${expanded ? '' : 'hidden'}>
-        <div class="class-block">
-          <div class="class-block-title">本班学生名册（可登记加入日期、中途退出）</div>
-          ${rosterHtml(c)}
-        </div>
-        <div class="class-block">
-          <div class="class-block-title row"><span>课次安排</span><span class="class-block-actions">${classTitleDelBtn}</span></div>
-          <div class="lesson-list">${regularRows}</div>
-        </div>
+      <div class="class-body" ${expanded && extras.length ? '' : 'hidden'}>
         ${extras.length ? `
         <div class="class-block">
           <div class="class-block-title">加时课</div>
