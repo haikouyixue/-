@@ -696,10 +696,10 @@ function periodBlock(l, showSync) {
       <div class="pb-actions"><button class="small-btn" onclick="event.stopPropagation();restoreSkippedLesson('${l.id}')">恢复本节</button></div>
     </div>`;
   }
-  // 本人课淡蓝底、其他老师课淡灰底，都降饱和；班级名用彩色字区分
+  // 本人课：淡蓝底 + 深色加粗班级名凸显；其他老师课：统一淡灰底 + 统一灰色班级名（不再按班彩色）
   const mine = isMineLesson(l);
   const bg = mine ? '#e8f0fe' : '#eef0f3';
-  const nameColor = courseNameColor(l.courseId || l.id);
+  const nameColor = mine ? '#1d4ed8' : '#5b6472';
   const name = lessonDisplayName(l);
   const syncBtn = showSync
     ? (l.published
@@ -2384,8 +2384,8 @@ window.addStudentRow = function(prefix, cls) {
     ? `<label>本班级首次上课日期（半路加入的学生填其第一次来上课的日期）</label><input class="tc-new-student-date" type="date" />`
     : '';
   row.innerHTML = `<label>新学生姓名</label><input class="${p}-new-student-name" placeholder="例如：王小明" />${dateField}`;
-  // 学生容器可能是 select 多选，新行插到容器后面，避免塞进 select
-  box.parentNode.insertBefore(row, box.nextSibling);
+  // 新行插到学生列表上方（工具栏之下），避免滚到列表底部再找输入框
+  box.parentNode.insertBefore(row, box);
 };
 window.addTcStudentRow = function() { addStudentRow('tc', 'tc-new-student'); };
 window.addExStudentRow = function() { addStudentRow('ex'); };
@@ -2717,7 +2717,7 @@ window.openExtraLesson = function(editLesson, presetCourseId) {
     <div class="field" id="ex-endDateBox" style="display:${repeatMode === 'weekly' ? 'block' : 'none'}"><label>结课截止日期（重复到此日为止）</label><input id="ex-endDate" type="date" value="${l?.endDate || ''}" /></div>
     <div class="field"><label>教室</label><select id="ex-room">${roomOptions(l?.room || '')}</select></div>
     <div class="field"><label>本节学生（勾选参加本节的学生）</label>
-      <div class="pick-toolbar"><input type="search" id="ex-student-search" placeholder="搜索学生姓名" oninput="filterPickList('ex')" /><button class="small-btn" type="button" onclick="addExStudentRow()">＋ 新建学生（插班生）</button></div>
+      <div class="pick-toolbar"><input type="search" id="ex-student-search" placeholder="搜索学生姓名" oninput="filterPickList('ex')" /><input id="ex-new-student-name" class="ex-new-student-name" type="text" placeholder="新学生姓名（插班生）" /><button class="small-btn" type="button" onclick="addExStudentRow()">＋ 新建学生（插班生）</button></div>
       <div id="ex-students" class="pick-list">${existing}</div>
     </div>
     <button class="primary" onclick="${saveBtn}">${l ? '保存修改' : '保存（自动进课表并可签到点名）'}</button>`);
