@@ -95,6 +95,10 @@ function normalize(d) {
   // 规整：同一班级只要已有任意已排课次，就移除残留的未排课草稿，避免课表同时间出现「已同步 + 未同步」两张卡片
   const hasScheduled = new Set(d.lessons.filter(l => l.scheduled).map(l => l.courseId));
   d.lessons = d.lessons.filter(l => !(hasScheduled.has(l.courseId) && !l.scheduled));
+  // 全局业务键去重：跨设备合并、重复保存、重复点排课都会产生 id 不同但同 老师+班级+日期+时段 的重复节。
+  // 以 teacherId + 班级名(title) + date + time 为业务键，常规节只保留第一条（优先已发布/已点名的版本），
+  // extra 插班、overridden 单节调课、completed 已完成节不参与去重，原样保留。
+  d.lessons = dedupeLessons(d.lessons);
   // 最后一道防线：剔除已被本机删除的 id（黑名单），防止任何来源的旧记录残留
   d.teachers = purgeDeleted(d.teachers);
   d.courses = purgeDeleted(d.courses);
@@ -571,17 +575,80 @@ function makeRecurringLesson(course, template, date) {
     kind: 'recurring', parentLessonId: template.id
   };
 }
+// ===== 防重复设置（存本机，默认开启）=====
+// 开启后：排课/单次课/同步前按「老师+班级名+日期+时段」业务键拦截重复，重复时弹窗提示而不是静默叠加。
+const DEDUP_SETTING_KEY = 'edu-demo-v3-dedup-guard';
+function getDedupGuard() {
+  try { return localStorage.getItem(DEDUP_SETTING_KEY) !== 'off'; } catch (e) { return true; }
+}
+function setDedupGuard(on) {
+  try { localStorage.setItem(DEDUP_SETTING_KEY, on ? 'on' : 'off'); } catch (e) {}
+}
+
+// 常规节的业务去重键：老师 + 班级名 + 日期 + 时段。
+// 用班级名(title)而非 courseId，可兜住「同名班级被重复建档成多个 courseId」导致的同格叠块。
+function lessonDedupKey(l) {
+  return `${l.teacherId || ''}||${(l.title || '').trim()}||${l.date || ''}||${l.time || ''}`;
+}
+// 按业务键查已有常规节（extra/overridden/completed 不视为重复占位），用于排课前拦截
+function findLessonByBizKey(teacherId, title, date, time, ignoreId) {
+  const k = `${teacherId || ''}||${(title || '').trim()}||${date || ''}||${time || ''}`;
+  return (data.lessons || []).find(l => {
+    if (!l || l.id === ignoreId) return false;
+    if (isProtectedLesson(l)) return false;
+    return lessonDedupKey(l) === k;
+  });
+}
+// 这些类型不参与常规节去重，必须原样保留
+function isProtectedLesson(l) {
+  return l.kind === 'extra' || l.overridden || l.status === 'completed';
+}
+// 全局去重：同业务键的常规节只保留一条。保留优先级：已点名完成 > 已发布 > 先出现；
+// 同优先级保留数组里靠前的一条，其余丢弃。
+// - extra 插班/加课：属于追加课，与常规节并存，不替换、不占键挡常规节；
+// - overridden 单节调课 / completed 已完成：顶替同键普通节，替换并占键，后面普通节不得叠上。
+function dedupeLessons(lessons) {
+  const out = [];
+  const seen = new Map(); // 普通节业务键 -> out 下标
+  const protectedKeys = new Set(); // overridden/completed 占用的业务键，普通节不得叠上
+  (lessons || []).forEach(l => {
+    if (!l || !l.id) { if (l) out.push(l); return; }
+    // extra 插班：无条件原样追加，不占键、不替换任何已占位节
+    if (l.kind === 'extra') { out.push(l); return; }
+    // overridden 调课 / completed 已完成：顶替同键普通节并占键
+    if (isProtectedLesson(l)) {
+      const k = lessonDedupKey(l);
+      protectedKeys.add(k);
+      const idx = seen.get(k);
+      if (idx !== undefined) { out[idx] = l; seen.delete(k); return; }
+      out.push(l);
+      return;
+    }
+    const k = lessonDedupKey(l);
+    if (protectedKeys.has(k)) return; // 已有调课/已完成节占位，普通节丢弃
+    const idx = seen.get(k);
+    if (idx === undefined) {
+      seen.set(k, out.length);
+      out.push(l);
+      return;
+    }
+    // 两条都是普通节：按优先级（completed>published>scheduled）择优保留
+    const score = x => (x.status === 'completed' ? 4 : x.published ? 2 : x.scheduled ? 1 : 0);
+    if (score(l) > score(out[idx])) out[idx] = l;
+  });
+  return out;
+}
 // 去重兜底：同 班级(courseId)+日期+时段 已存在常规节时，跳过待推入的重复节，避免重复排课/重复保存整批叠加。
 // 只对常规铺开节去重；extra 插班、overridden 调课、completed 已完成不参与。
 function dedupPushableLessons(existing, toPush) {
   const seen = new Set(
-    existing.filter(l => l.kind !== 'extra' && !l.overridden && l.status !== 'completed')
-      .map(l => `${l.courseId}||${l.date}||${l.time}`)
+    existing.filter(l => !isProtectedLesson(l))
+      .map(l => lessonDedupKey(l))
   );
   return toPush.filter(l => {
     // extra 插班、overridden 调课、completed 已完成不参与去重，原样放行
-    if (l.kind === 'extra' || l.overridden || l.status === 'completed') return true;
-    const k = `${l.courseId}||${l.date}||${l.time}`;
+    if (isProtectedLesson(l)) return true;
+    const k = lessonDedupKey(l);
     if (seen.has(k)) return false;
     seen.add(k);
     return true;
@@ -768,7 +835,7 @@ function renderPeriodGrid(dates, lessons, showSync) {
   // 每行：节次时间轴格 + 7 个星期格
   const rows = PERIOD_SLOTS.map((slot, pi) => {
     const cells = dates.map((date, di) => {
-      const list = buckets[pi][di].sort((a, b) => (a.time || '').localeCompare(b.time || ''));
+    const list = dedupeLessons(buckets[pi][di]).sort((a, b) => (a.time || '').localeCompare(b.time || ''));
       if (!list.length) return `<div class="pg-cell empty"></div>`;
       return `<div class="pg-cell">${list.map(l => periodBlock(l, showSync)).join('')}</div>`;
     }).join('');
@@ -898,7 +965,7 @@ function renderPageMonthView(lessons) {
   const head = ['周一', '周二', '周三', '周四', '周五', '周六', '周日'].map(n => `<div class="m-head">${n}</div>`).join('');
   const grid = cells.map(date => {
     if (!date) return '<div class="m-cell empty"></div>';
-    const dayLessons = lessons.filter(l => l.date === date).sort((a, b) => a.time.localeCompare(b.time));
+    const dayLessons = dedupeLessons(lessons.filter(l => l.date === date)).sort((a, b) => a.time.localeCompare(b.time));
     const isToday = date === today;
     return `<div class="m-cell ${isToday ? 'today' : ''}"><div class="m-date">${Number(date.slice(8))}</div>${dayLessons.map(l => monthLessonBlock(l, true)).join('') || ''}</div>`;
   }).join('');
@@ -919,7 +986,7 @@ function renderPageYearView(lessons) {
   const months = [];
   for (let m = 1; m <= 12; m++) {
     const prefix = `${pageYearCursor}-${String(m).padStart(2, '0')}`;
-    const list = yearLessons.filter(l => l.date.startsWith(prefix)).sort((a, b) => a.date.localeCompare(b.date) || a.time.localeCompare(b.time));
+    const list = dedupeLessons(yearLessons.filter(l => l.date.startsWith(prefix))).sort((a, b) => a.date.localeCompare(b.date) || a.time.localeCompare(b.time));
     months.push({ m, list });
   }
   const total = yearLessons.length;
@@ -1131,7 +1198,7 @@ function myClasses() {
     content.innerHTML = html;
     return;
   }
-  const lessonsOf = c => data.lessons.filter(l => l.courseId === c.id).sort((a, b) => a.date.localeCompare(b.date) || a.time.localeCompare(b.time));
+  const lessonsOf = c => dedupeLessons(data.lessons.filter(l => l.courseId === c.id)).sort((a, b) => a.date.localeCompare(b.date) || a.time.localeCompare(b.time));
   const sortKey = c => {
     const first = lessonsOf(c)[0];
     return first ? `${first.date} ${first.time}` : '9999-12-31 23:59';
@@ -1456,7 +1523,7 @@ function renderMonthView(mine) {
   const head = ['周一', '周二', '周三', '周四', '周五', '周六', '周日'].map(n => `<div class="m-head">${n}</div>`).join('');
   const grid = cells.map(date => {
     if (!date) return '<div class="m-cell empty"></div>';
-    const dayLessons = mine.filter(l => l.date === date).sort((a, b) => a.time.localeCompare(b.time));
+    const dayLessons = dedupeLessons(mine.filter(l => l.date === date)).sort((a, b) => a.time.localeCompare(b.time));
     const isToday = date === today;
     return `<div class="m-cell ${isToday ? 'today' : ''}"><div class="m-date">${Number(date.slice(8))}</div>${dayLessons.map(l => monthLessonBlock(l, false)).join('') || ''}</div>`;
   }).join('');
@@ -1470,7 +1537,7 @@ function renderYearView(mine) {
   const months = [];
   for (let m = 1; m <= 12; m++) {
     const prefix = `${yearCursor}-${String(m).padStart(2, '0')}`;
-    const list = yearLessons.filter(l => l.date.startsWith(prefix)).sort((a, b) => a.date.localeCompare(b.date) || a.time.localeCompare(b.time));
+    const list = dedupeLessons(yearLessons.filter(l => l.date.startsWith(prefix))).sort((a, b) => a.date.localeCompare(b.date) || a.time.localeCompare(b.time));
     months.push({ m, list });
   }
   const total = yearLessons.length;
@@ -1744,6 +1811,13 @@ function lessonData() {
     <span class="range-custom" style="display:${ledgerRange === 'custom' ? 'inline-flex' : 'none'}"><input id="rangeStart" type="date" value="${ledgerStart}" /><span>至</span><input id="rangeEnd" type="date" value="${ledgerEnd}" /></span>
   </div></div>`;
 
+  // 防重复设置开关：排课前按「老师+班级名+日期+时段」拦截重复，避免同格叠块
+  const guardOn = getDedupGuard();
+  html += `<div class="card" style="margin-top:12px"><div class="section-head" style="justify-content:space-between">
+    <span><strong>排课防重复</strong><div class="stat-note" style="margin-top:4px">开启后，同一老师同一班级同一日期同时段重复排课时会拦截提示，不再静默叠块；同名班级重复建档也能拦住。</div></span>
+    <label class="pick-row" style="gap:8px;cursor:pointer"><input type="checkbox" id="dedupGuardToggle" ${guardOn ? 'checked' : ''}><span>${guardOn ? '已开启' : '已关闭'}</span></label>
+  </div></div>`;
+
   if (!myCourses.length && !allMyStudentIds.size) {
     html += '<div class="empty">当前老师还没有分配班级或学生</div></div>';
   } else if (ledgerMode === 'course') {
@@ -1757,6 +1831,7 @@ function lessonData() {
   $('#rangePicker')?.addEventListener('change', e => { ledgerRange = e.target.value; render(); });
   $('#rangeStart')?.addEventListener('change', e => { ledgerStart = e.target.value; render(); });
   $('#rangeEnd')?.addEventListener('change', e => { ledgerEnd = e.target.value; render(); });
+  $('#dedupGuardToggle')?.addEventListener('change', e => { setDedupGuard(e.target.checked); toast(e.target.checked ? '排课防重复已开启' : '排课防重复已关闭'); render(); });
 }
 
 window.setLedgerMode = function(mode) {
@@ -2502,6 +2577,9 @@ window.saveTeacherClass = function(courseId) {
   if (courseId) {
     const course = data.courses.find(c => c.id === courseId);
     if (!course) return toast('班级不存在');
+    // 改名时也拦截同名（排除自身），避免改出第二个同名班级导致同格叠块
+    const dupName = data.courses.find(c => c.id !== courseId && c.teacherId === teacherId && (c.name || '').trim() === name);
+    if (dupName) return toast(`已存在同名班级「${name}」，请直接在该班级上编辑，不要重复新建或改名重名`);
     course.name = name; course.teacherId = teacherId; course.students = studentIds; course.room = room;
     course.repeatMode = repeatMode; course.startDate = date; course.endDate = endDate;
     course.weekdays = repeatMode === 'weekly' ? weekdays : [];
@@ -2538,6 +2616,9 @@ window.saveTeacherClass = function(courseId) {
     return;
   }
   const cid = 'c' + Date.now();
+  // 同名班级拦截：同一老师下不允许再建同名班级，避免重复建档导致周视图同格叠多个同名块
+  const dupCourse = data.courses.find(c => c.teacherId === teacherId && (c.name || '').trim() === name);
+  if (dupCourse) return toast(`已存在同名班级「${name}」，请直接在该班级上编辑/排课，不要重复新建`);
   data.courses.push({ id: cid, name, teacherId, students: studentIds, room, repeatMode, startDate: date, endDate, weekdays: repeatMode === 'weekly' ? weekdays : [], totalSessions: null });
   // 新建班级只建班级信息，课程默认未排课（scheduled=false）；需在我的班级点「排课」才落定
   data.lessons.push({ id: 'l' + Date.now(), courseId: cid, teacherId, title: name, date, time, room, status: 'scheduled', repeat, attendance: {}, published: false, scheduled: false, kind: 'template' });
@@ -2637,6 +2718,15 @@ window.saveScheduleLesson = function(courseId) {
       findLessonConflict(course.teacherId, d, draft.time, courseId, draft.id, course.students, null, draft.room)
     ).find(Boolean);
     if (hit) return toast(conflictToastMsg(hit, course.teacherId, null, draft.room));
+    // 防重复拦截（可在上课数据页开关）：按「老师+班级名+日期+时段」业务键查已有常规节，
+    // 同名班级即使被重复建档成不同 courseId 也能拦住，避免同格叠块。
+    if (getDedupGuard()) {
+      const dupDates = allDates.filter(d => picked.includes(d))
+        .filter(d => findLessonByBizKey(course.teacherId, course.name, d, draft.time, draft.id));
+      if (dupDates.length) {
+        return toast(`防重复：${course.name} 在 ${dupDates.slice(0, 3).join('、')}${dupDates.length > 3 ? ' 等' : ''} 已有同时段课次，未重复排课。如需调整请在原课次上修改。`);
+      }
+    }
     // 项4 同步分层：排课落定先进「我的课表/签到点名」，默认不上首页；
     // 需在班级卡片点「同步到首页」才发布到首页排课网格。
     draft.scheduled = true;
@@ -2658,8 +2748,10 @@ window.saveScheduleLesson = function(courseId) {
   const time = `${start}-${end}`;
   const conflict = findLessonConflict(course.teacherId, date, time, courseId, null, null, null, room);
   if (conflict) return toast(conflictToastMsg(conflict, course.teacherId, null, room));
-  const dupKey = `${courseId}||${date}||${time}`;
-  const already = data.lessons.some(l => `${l.courseId}||${l.date}||${l.time}` === dupKey && l.kind !== 'extra' && !l.overridden && l.status !== 'completed');
+  // 防重复：按业务键（老师+班级名+日期+时段）判重，兜住同名班级不同 courseId
+  const already = getDedupGuard()
+    ? findLessonByBizKey(course.teacherId, course.name, date, time, null)
+    : data.lessons.some(l => `${l.courseId}||${l.date}||${l.time}` === `${courseId}||${date}||${time}` && l.kind !== 'extra' && !l.overridden && l.status !== 'completed');
   if (already) return toast('该班级此日期此时段已有课次，未重复添加');
   data.lessons.push({ id: 'l' + Date.now(), courseId, teacherId: course.teacherId, title: course.name, date, time, room, status: 'scheduled', repeat: 'once', attendance: {}, published: false, scheduled: true });
   saveData(data); closeModal(); render(); toast('已排课，已进入我的课表与签到点名；点「同步到首页」才上首页');
