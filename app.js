@@ -14,11 +14,16 @@ const SUPABASE_ANON_KEY = 'sb_publishable_M1V1dRPaMWi99P_TFwWZmA_csHDy5mw';
 const CLOUD_TABLE = 'edu_state'; // 表名（与建表 SQL 一致）
 const CLOUD_ROW_ID = 'main';    // 全机构共用一条记录
 const DELETED_KEY = 'edu-demo-v3-deleted-ids'; // 已删除记录 id 黑名单（防云端合并回灌）
+const OFFLINE_QUEUE_KEY = 'edu-demo-v3-offline-queue'; // 断网期间待补传的改动（独立于业务缓存）
 
 let sb = null;
 let sbReady = false;
 let cloudTimer = null;
 let lastCloudJson = ''; // 上次成功上云的快照，避免重复写
+let realtimeChannel = null; // Realtime 订阅句柄
+let lastRemoteJson = ''; // 上次收到的云端快照，避免自写自触发循环
+let pendingOfflineJson = ''; // 断网期间待补传的本机改动（内存 + 本地独立队列）
+try { pendingOfflineJson = localStorage.getItem(OFFLINE_QUEUE_KEY) || ''; } catch (e) { pendingOfflineJson = ''; }
 // 防倒灌：本会话启动时的本地快照。云端为空时，只有本机相对此快照发生了本次
 // 新建/改动（用户亲手操作）才允许上云；纯残留旧缓存（与快照一致）绝不回灌。
 let sessionBaselineJson = '';
@@ -48,10 +53,40 @@ function initCloud() {
     sb = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY, { auth: { persistSession: false } });
     sbReady = true;
     setSyncBadge('online', '已连接云端');
+    subscribeRealtime();
+    flushPendingOffline(); // 联网/连上后补传断网遗留改动
   } catch (e) {
     console.error('[Supabase init]', e);
     sbReady = false;
     setSyncBadge('offline', '云端连接失败');
+  }
+}
+
+// 订阅云端表变更：别的设备改了数据，本机即时合并重渲染，缩小并发覆盖窗口。
+// 若数据库侧未开启 Realtime 发布，订阅静默失败，自动退回「保存前重拉 + 手动刷新」。
+function subscribeRealtime() {
+  if (!sb || realtimeChannel) return;
+  try {
+    realtimeChannel = sb
+      .channel('edu-state-changes')
+      .on('postgres_changes', { event: '*', schema: 'public', table: CLOUD_TABLE, filter: `id=eq.${CLOUD_ROW_ID}` },
+        (payload) => {
+          const row = payload?.new;
+          if (!row || !row.data) return;
+          const incoming = JSON.stringify(row.data);
+          // 本机刚写上去的快照不重复触发，避免自写自合并抖动
+          if (incoming === lastRemoteJson || incoming === lastCloudJson) return;
+          lastRemoteJson = incoming;
+          // 云端有更新：合并进内存并重渲染（不打断当前操作）
+          pullCloud(true);
+        })
+      .subscribe((status) => {
+        if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
+          console.warn('[Realtime] 订阅未生效（可能未开启表级 realtime 发布），已退回手动/保存前同步');
+        }
+      });
+  } catch (e) {
+    console.warn('[Realtime subscribe]', e);
   }
 }
 
@@ -112,13 +147,17 @@ function loadData() {
   return local;
 }
 
-// 保存：先写本地，再防抖上云；云端不可达时仅本地保存，不阻断操作
+// 保存：内存为权威，本地缓存仅断网兜底；防抖上云，云端不可达则暂存待补传，不阻断操作
 function saveData(data) {
   writeLocal(data);
-  if (!sbReady) return;
+  dirtyThisSession = true; // 本会话用户产生了改动，云端空时允许把本次改动上云
   const json = JSON.stringify(data);
   if (json === lastCloudJson) return;
-  dirtyThisSession = true; // 本会话用户产生了改动，云端空时允许把本次改动上云
+  if (!sbReady) {
+    pendingOfflineJson = json;
+    try { localStorage.setItem(OFFLINE_QUEUE_KEY, json); } catch (e) {}
+    return;
+  }
   setSyncBadge('syncing', '同步中…');
   clearTimeout(cloudTimer);
   cloudTimer = setTimeout(() => pushCloud(json), 600);
@@ -146,11 +185,26 @@ async function pushCloud(json) {
     const { error: upErr } = await sb.from(CLOUD_TABLE).upsert(payload);
     if (upErr) throw upErr;
     lastCloudJson = JSON.stringify(local);
+    lastRemoteJson = lastCloudJson;
+    pendingOfflineJson = ''; // 补传成功，清掉暂存
+    try { localStorage.removeItem(OFFLINE_QUEUE_KEY); } catch (e) {}
     setSyncBadge('online', '已同步云端');
   } catch (e) {
     console.error('[Supabase push]', e);
-    setSyncBadge('offline', '云端同步失败（已存本机）');
+    // 断网/不可达：暂存本次改动（内存 + 本地独立队列），联网后自动补传
+    pendingOfflineJson = json;
+    try { localStorage.setItem(OFFLINE_QUEUE_KEY, json); } catch (e) {}
+    setSyncBadge('offline', '已暂存，联网自动补传');
   }
+}
+
+// 网络恢复后自动补传断网期间暂存的改动
+async function flushPendingOffline() {
+  if (!sbReady || !pendingOfflineJson) return;
+  const json = pendingOfflineJson;
+  pendingOfflineJson = '';
+  setSyncBadge('syncing', '补传中…');
+  await pushCloud(json);
 }
 
 // 按记录合并：把云端 remote 与本地 local 逐 id 合并。
@@ -179,13 +233,15 @@ function mergeByIdRemoteWins(localArr, remoteArr) {
   return Array.from(map.values());
 }
 
-// 打开时从云端拉取最新；按记录合并进本地（不再整份覆盖），空云端不抹本地
-async function pullCloud() {
+// 打开时/实时推送时从云端拉取最新；按记录合并进内存，以云端为准。
+// silent=true 用于 Realtime 后台合并：不改动徽标、不在未登录时强切界面。
+async function pullCloud(silent) {
   if (!sbReady) return;
   try {
     const { data: row, error } = await sb.from(CLOUD_TABLE).select('data,updated_at').eq('id', CLOUD_ROW_ID).maybeSingle();
     if (error) throw error;
-    const local = normalize(readLocal());
+    // 合并基准：当前内存 data（权威），读本地缓存仅作断网兜底补充
+    const local = normalize(data || readLocal() || seedData());
     const localCount = (local.teachers.length + local.lessons.length + local.students.length);
     const remote = row && row.data ? normalize(row.data) : null;
     const remoteCount = remote ? (remote.teachers.length + remote.lessons.length + remote.students.length) : 0;
@@ -202,12 +258,15 @@ async function pullCloud() {
         data = fresh;
         writeLocal(fresh);
         lastCloudJson = JSON.stringify(fresh);
-        loggedIn = false; currentTeacherId = ''; saveLogin();
-        renderLogin();
+        if (!silent) {
+          loggedIn = false; currentTeacherId = ''; saveLogin();
+          renderLogin();
+        }
       }
       return;
     }
-    // 按记录合并：打开页面以云端最新为准，同 id 云端覆盖本机旧副本；
+    lastRemoteJson = JSON.stringify(remote);
+    // 按记录合并：以云端最新为准，同 id 云端覆盖本机旧副本；
     // 本机多出、云端没有的记录并入；已被本机删除的 id 一律跳过，不回灌
     const merged = normalize({
       teachers: mergeByIdRemoteWins(purgeDeleted(local.teachers), purgeDeleted(remote.teachers)),
@@ -220,14 +279,15 @@ async function pullCloud() {
     data = merged;
     writeLocal(data);
     lastCloudJson = mergedJson;
+    if (!silent) setSyncBadge('online', '已同步云端');
     // 若当前登录老师在合并后数据里仍存在则保持，否则回到登录层
     const still = data.teachers.find(t => t.id === currentTeacherId);
     if (loggedIn && still) { render(); }
-    else if (loggedIn) { loggedIn = false; currentTeacherId = ''; enterLogin(); }
-    else { renderLogin(); }
+    else if (!silent && loggedIn) { loggedIn = false; currentTeacherId = ''; enterLogin(); }
+    else if (!silent) { renderLogin(); }
   } catch (e) {
     console.error('[Supabase pull]', e);
-    setSyncBadge('offline', '云端读取失败（已用本机数据）');
+    if (!silent) setSyncBadge('offline', '云端读取失败（已用本机数据）');
   }
 }
 
@@ -248,15 +308,17 @@ function downloadCsv(filename, headers, rows) {
 window.exportAttendanceCsv = function() {
   const mine = data.lessons.filter(l => l.teacherId === currentTeacherId).sort((a, b) => a.date.localeCompare(b.date) || a.time.localeCompare(b.time));
   const rows = [];
+  let seq = 0;
   mine.forEach(l => {
     lessonStudentIds(l).forEach(sid => {
+      seq += 1;
       const st = data.students.find(x => x.id === sid);
       const att = l.attendance?.[sid];
       const reason = att === 'leave' ? (l.leaveReason?.[sid] || '') : '';
-      rows.push([l.date, l.time, l.title, st?.name || sid, att === 'present' ? '上课' : att === 'leave' ? '请假' : '未点名', reason]);
+      rows.push([seq, l.date, l.time, l.title, st?.name || sid, att === 'present' ? '上课' : att === 'leave' ? '请假' : '未点名', reason]);
     });
   });
-  downloadCsv('签到考勤明细.csv', ['日期', '时间', '课程', '学生', '考勤', '请假理由'], rows);
+  downloadCsv('签到考勤明细.csv', ['序号', '日期', '时间', '课程', '学生', '考勤', '请假理由'], rows);
 };
 
 window.exportLedgerCsv = function(courseId) {
@@ -266,6 +328,7 @@ window.exportLedgerCsv = function(courseId) {
   const summary = {};
   course.students.forEach(sid => { summary[sid] = { present: 0, leave: 0 }; });
   const rows = [];
+  let seq = 0;
   courseLessons.forEach(l => {
     lessonStudentIds(l).forEach(sid => {
       summary[sid] = summary[sid] || { present: 0, leave: 0 };
@@ -274,13 +337,14 @@ window.exportLedgerCsv = function(courseId) {
       if (att === 'present') summary[sid].present++;
       else if (att === 'leave') summary[sid].leave++;
       const reason = att === 'leave' ? (l.leaveReason?.[sid] || '') : '';
-      rows.push([l.date, l.time, course.name, st?.name || sid, att === 'present' ? '上课' : att === 'leave' ? '请假' : '未点名', reason, `累计上课 ${summary[sid].present}`, `累计请假 ${summary[sid].leave}`]);
+      seq += 1;
+      rows.push([seq, l.date, l.time, course.name, st?.name || sid, att === 'present' ? '上课' : att === 'leave' ? '请假' : '未点名', reason, `累计上课 ${summary[sid].present}`, `累计请假 ${summary[sid].leave}`]);
     });
   });
   const rangeTag = ledgerRange === 'all' ? '全部' : ledgerRange === 'week' ? '本周' : ledgerRange === 'month' ? '本月' : ledgerRange === 'year' ? '本年' : `${ledgerStart || '起'}至${ledgerEnd || '止'}`;
   const body = [];
   body.push(['考勤台账（按班级 · ' + rangeTag + '）']);
-  body.push(['日期', '时间', '班级', '学生', '考勤', '请假理由', '累计上课', '累计请假']);
+  body.push(['序号', '日期', '时间', '班级', '学生', '考勤', '请假理由', '累计上课', '累计请假']);
   rows.forEach(r => body.push(r));
   body.push([]);
   // 空一行后附学生累计汇总
@@ -302,18 +366,20 @@ window.exportStudentLedgerCsv = function(studentId) {
     .sort((a, b) => a.date.localeCompare(b.date) || a.time.localeCompare(b.time));
   let present = 0, leave = 0;
   const rows = [];
+  let seq = 0;
   myLessons.forEach(l => {
     const att = l.attendance?.[studentId];
     if (att === 'present') present++;
     else if (att === 'leave') leave++;
     const reason = att === 'leave' ? (l.leaveReason?.[studentId] || '') : '';
     const cname = l.kind === 'extra' ? (l.title || '额外课') : courseName(l.courseId);
-    rows.push([l.date, l.time, cname, att === 'present' ? '上课' : att === 'leave' ? '请假' : '未点名', reason]);
+    seq += 1;
+    rows.push([seq, l.date, l.time, cname, att === 'present' ? '上课' : att === 'leave' ? '请假' : '未点名', reason]);
   });
   const rangeTag = ledgerRange === 'all' ? '全部' : ledgerRange === 'week' ? '本周' : ledgerRange === 'month' ? '本月' : ledgerRange === 'year' ? '本年' : `${ledgerStart || '起'}至${ledgerEnd || '止'}`;
   const body = [];
   body.push([`考勤台账（按学生 · ${student.name} · ${rangeTag}）`]);
-  body.push(['日期', '时间', '班级/课程', '考勤', '请假理由']);
+  body.push(['序号', '日期', '时间', '班级/课程', '考勤', '请假理由']);
   rows.forEach(r => body.push(r));
   body.push([]);
   body.push(['学生累计汇总']);
@@ -429,6 +495,14 @@ function addDays(dateStr, n) {
   const day = String(d.getDate()).padStart(2, '0');
   return `${y}-${m}-${day}`;
 }
+// 本地当天 YYYY-MM-DD（东八区凌晨不再被 toISOString 的 UTC 提早一天）
+function todayLocal() {
+  const d = new Date();
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
 // Date -> 本地 YYYY-MM-DD
 function fmtDate(d) {
   const y = d.getFullYear();
@@ -498,7 +572,7 @@ function courseRuleText(course) {
   if (course.repeatMode === 'weekdays') return `周一至周五｜${range}${skip}`;
   if (course.repeatMode === 'weekdaysSat') return `周一至周六｜${range}${skip}`;
   if (course.repeatMode === 'daily') return `每天同一时间｜${range}${skip}`;
-  return `单次｜${course.startDate}`;
+  return `单次｜${course.startDate}${skip}`;
 }
 // 旧 repeatMode 数据在编辑时转成新的 weekly + weekdays 勾选
 function legacyWeekdays(course) {
@@ -817,7 +891,7 @@ function periodIndexOf(timeStr) {
 // 节次 × 星期 网格（参考教室课程表）：左侧固定节次时间轴列，课程块按开始时间落进对应节次行。
 // 块内不再重复显示时间段，只显「班级｜老师｜教室」。
 function renderPeriodGrid(dates, lessons, showSync) {
-  const today = new Date().toISOString().slice(0, 10);
+  const today = todayLocal();
   const dayNames = ['周一', '周二', '周三', '周四', '周五', '周六', '周日'];
   // 表头：第一格为节次列，后接七天
   const head = `<div class="pg-corner">节次</div>` + dates.map((date, i) => {
@@ -854,10 +928,11 @@ function periodBlock(l, showSync) {
       <div class="pb-actions"><button class="small-btn" onclick="event.stopPropagation();restoreSkippedLesson('${l.id}')">恢复本节</button></div>
     </div>`;
   }
-  // 本人课：淡蓝底 + 深色加粗班级名凸显；其他老师课：统一淡灰底 + 统一灰色班级名（不再按班彩色）
+  // 本人课：暖靛蓝实底白字凸显；其他老师课：统一浅灰底 + 统一灰色班级名（不再按班彩色）
   const mine = isMineLesson(l);
-  const bg = mine ? '#cfe0ff' : '#eef0f3';
-  const nameColor = mine ? '#1e3a8a' : '#5b6472';
+  const bg = mine ? '#1d3f9e' : '#eceef3';
+  const nameColor = mine ? '#ffffff' : '#5b6472';
+  const subColor = mine ? '#d6e0f7' : '#5b6472';
   const name = lessonDisplayName(l);
   const syncBtn = showSync
     ? (l.published
@@ -869,7 +944,7 @@ function periodBlock(l, showSync) {
   const subBits = [];
   if (teacherPart) subBits.push(`<span class="pb-teacher">${teacherPart}</span>`);
   if (l.room) subBits.push(`<span class="pb-room">${l.room}</span>`);
-  const subLine = `<div class="pb-sub">${syncBtn ? `<span class="pb-sync">${syncBtn}</span>` : ''}${subBits.join('<span class="pb-sep">｜</span>')}</div>`;
+  const subLine = `<div class="pb-sub" style="color:${subColor}">${syncBtn ? `<span class="pb-sync">${syncBtn}</span>` : ''}${subBits.join('<span class="pb-sep">｜</span>')}</div>`;
   // 我的课表（showSync=true）里，未完成的已排课次可单节调课/停课；已点名的不动
   const canAct = showSync && l.scheduled && l.status !== 'completed';
   const actLine = canAct ? `<div class="pb-actions">
@@ -961,7 +1036,7 @@ function renderPageMonthView(lessons) {
   for (let i = 0; i < startDow; i++) cells.push(null);
   for (let d = 1; d <= daysInMonth; d++) cells.push(`${y}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`);
   while (cells.length % 7 !== 0) cells.push(null);
-  const today = new Date().toISOString().slice(0, 10);
+  const today = todayLocal();
   const head = ['周一', '周二', '周三', '周四', '周五', '周六', '周日'].map(n => `<div class="m-head">${n}</div>`).join('');
   const grid = cells.map(date => {
     if (!date) return '<div class="m-cell empty"></div>';
@@ -1073,14 +1148,14 @@ function studentWeekPanel(dates, scopeTeacherId) {
     });
   });
   tableRows.sort((a, b) => a.name.localeCompare(b.name, 'zh') || a.weekday.localeCompare(b.weekday, 'zh') || a.time.localeCompare(b.time));
-  const bodyRows = tableRows.map(r =>
-    `<tr class="sw-row" data-name="${r.name}"><td><strong>${r.name}</strong></td><td>${r.course}</td><td>${r.weekday}</td><td>${r.time}</td></tr>`
+  const bodyRows = tableRows.map((r, idx) =>
+    `<tr class="sw-row" data-name="${r.name}"><td class="seq">${idx + 1}</td><td><strong>${r.name}</strong></td><td>${r.course}</td><td>${r.weekday}</td><td>${r.time}</td></tr>`
   ).join('');
   const panelId = scopeTeacherId ? 'stuWeekSearchMine' : 'stuWeekSearchAll';
   return `<div class="card stu-week-panel">
     <div class="section-head"><h3>本周学生上课情况</h3><span class="badge blue">${Object.keys(byStudent).length} 名学生</span></div>
     <div class="stu-week-toolbar"><input type="search" id="${panelId}" placeholder="输入学生姓名筛选" /></div>
-    <div class="table-wrap stu-week-table"><table><thead><tr><th>学生</th><th>班级</th><th>星期</th><th>时间</th></tr></thead><tbody>${bodyRows || '<tr><td colspan="4" class="empty small">本周暂无已排课学生</td></tr>'}</tbody></table></div>
+    <div class="table-wrap stu-week-table"><table><thead><tr><th style="width:48px">序号</th><th>学生</th><th>班级</th><th>星期</th><th>时间</th></tr></thead><tbody>${bodyRows || '<tr><td colspan="5" class="empty small">本周暂无已排课学生</td></tr>'}</tbody></table></div>
   </div>`;
 }
 
@@ -1099,13 +1174,13 @@ window.openDetail = function(kind) { detailTarget = kind; render(); };
 window.switchWeek = function(delta) { weekOffset = weekOffset + delta; render(); };
 window.backThisWeek = function() { weekOffset = 0; render(); };
 function teacherDirectory() {
-  content.innerHTML = `<div class="card"><div class="section-head"><h2>在册老师</h2><div class="mini-actions"><button class="primary" onclick="openAddTeacher()">新增老师</button><button class="small-btn" onclick="openDetail(null)">返回概览</button></div></div><div class="table-wrap"><table><thead><tr><th>老师</th><th>电话</th><th>任课班级</th><th>操作</th></tr></thead><tbody>${data.teachers.map(t => {
+  content.innerHTML = `<div class="card"><div class="section-head"><h2>在册老师</h2><div class="mini-actions"><button class="primary" onclick="openAddTeacher()">新增老师</button><button class="small-btn" onclick="openDetail(null)">返回概览</button></div></div><div class="table-wrap"><table><thead><tr><th style="width:48px">序号</th><th>老师</th><th>电话</th><th>任课班级</th><th>操作</th></tr></thead><tbody>${data.teachers.map((t, ti) => {
     const courses = data.courses.filter(c => c.teacherId === t.id);
-    return `<tr><td><strong>${t.name}</strong></td><td>${t.phone}</td><td>${courses.map(c => c.name).join('、') || '暂无班级'}</td><td><div class="mini-actions"><button class="small-btn" onclick="editTeacher('${t.id}')">编辑</button></div></td></tr>`;
+    return `<tr><td class="seq">${ti + 1}</td><td><strong>${t.name}</strong></td><td>${t.phone}</td><td>${courses.map(c => c.name).join('、') || '暂无班级'}</td><td><div class="mini-actions"><button class="small-btn" onclick="editTeacher('${t.id}')">编辑</button></div></td></tr>`;
   }).join('')}</tbody></table></div></div>`;
 }
 function studentDirectory() {
-  content.innerHTML = `<div class="card"><div class="section-head"><h2>在读学生</h2><div class="mini-actions"><button class="primary" onclick="openAddStudent()">新增学生</button><button class="small-btn" onclick="openDetail(null)">返回概览</button></div></div><div class="table-wrap"><table><thead><tr><th>学生</th><th>家长称呼</th><th>联系电话</th><th>备注（学生特点 / 学习情况）</th><th>操作</th></tr></thead><tbody>${data.students.map(s => `<tr><td><strong>${s.name}</strong></td><td>${s.parent || '—'}</td><td>${s.phone || '—'}</td><td><input class="remark-input" value="${s.remark || ''}" placeholder="如：基础薄弱、需多练计算" onchange="setStudentRemark('${s.id}',this.value)" /></td><td><button class="small-btn" onclick="editStudent('${s.id}')">编辑</button></td></tr>`).join('')}</tbody></table></div></div>`;
+  content.innerHTML = `<div class="card"><div class="section-head"><h2>在读学生</h2><div class="mini-actions"><button class="primary" onclick="openAddStudent()">新增学生</button><button class="small-btn" onclick="openDetail(null)">返回概览</button></div></div><div class="table-wrap"><table><thead><tr><th style="width:48px">序号</th><th>学生</th><th>家长称呼</th><th>联系电话</th><th>备注（学生特点 / 学习情况）</th><th>操作</th></tr></thead><tbody>${data.students.map((s, si) => `<tr><td class="seq">${si + 1}</td><td><strong>${s.name}</strong></td><td>${s.parent || '—'}</td><td>${s.phone || '—'}</td><td><input class="remark-input" value="${s.remark || ''}" placeholder="如：基础薄弱、需多练计算" onchange="setStudentRemark('${s.id}',this.value)" /></td><td><button class="small-btn" onclick="editStudent('${s.id}')">编辑</button></td></tr>`).join('')}</tbody></table></div></div>`;
 }
 window.setStudentRemark = function(id, val) {
   const s = data.students.find(x => x.id === id);
@@ -1118,7 +1193,7 @@ function notifications() {
   // 按每位老师的课表时间自动生成上课通知，不再手动新建；分今天上课 / 未上课 / 已上课三块
   // 顶部周/月/年视图切换，三块都只列当前视图范围内的课次
   const now = new Date();
-  const today = now.toISOString().slice(0, 10);
+  const today = todayLocal();
   const nowHM = now.toTimeString().slice(0, 5);
   const inRange = pageDateSet();
   // 只显示当前登录老师本人的课程：本人授课 / 本人创建 / 本人班级下的课次，不显示其它老师的通知
@@ -1275,7 +1350,7 @@ function myClasses() {
       if (l.skipped) return '<span class="lesson-tag" style="background:#e9ecef;color:#868e96">已取消</span>';
       if (l.status === 'completed') return '<span class="lesson-tag" style="background:#e6f4ea;color:#1a7f37">已完成</span>';
       if (l.overridden) return '<span class="lesson-tag" style="background:#fff4e5;color:#b26a00">已调整</span>';
-      return '<span class="lesson-tag" style="background:#eef2ff;color:#2563eb">已排</span>';
+      return '<span class="lesson-tag" style="background:var(--soft);color:var(--primary)">已排</span>';
     };
 
     let regularRows = '';
@@ -1283,7 +1358,7 @@ function myClasses() {
       regularRows = `
         <div class="lesson-line regular">
           <span class="lesson-when">${ruleText}</span>
-          <span class="lesson-tag" style="background:#eef2ff;color:#2563eb">待排课</span>
+          <span class="lesson-tag" style="background:var(--soft);color:var(--primary)">待排课</span>
           <span class="lesson-room">${draft.room || '未填'}</span>
           <span class="lesson-actions">${delClassBtn}</span>
         </div>`;
@@ -1483,7 +1558,7 @@ function mySchedule() {
   let skippedPanel = '';
   if (skippedList.length) {
     skippedPanel = `<div class="section-head" style="margin-top:18px"><h3>已取消待恢复的节（${skippedList.length}）</h3><span class="stat-note">这些节在课表原日期显示为灰色「已取消」占位，已退出签到点名，可随时恢复；其他周次不受影响</span></div>
-      <div class="table-wrap"><table><thead><tr><th>课程</th><th>日期</th><th>星期</th><th>时间</th><th>取消原因 / 去向</th><th>操作</th></tr></thead><tbody>${skippedList.map(l => `<tr><td>${lessonDisplayName(l)}</td><td>${l.date}</td><td>${weekdayLabel(l.date)}</td><td>${l.time}</td><td class="stat-note">${l.skipReason || '—'}${l.skipDest ? '｜' + l.skipDest : ''}</td><td><div class="mini-actions"><button class="small-btn" onclick="restoreSkippedLesson('${l.id}')">恢复本节</button><button class="small-btn" onclick="openRescheduleLesson('${l.id}')">先调时间</button></div></td></tr>`).join('')}</tbody></table></div>`;
+      <div class="table-wrap"><table><thead><tr><th style="width:48px">序号</th><th>课程</th><th>日期</th><th>星期</th><th>时间</th><th>取消原因 / 去向</th><th>操作</th></tr></thead><tbody>${skippedList.map((l, si) => `<tr><td class="seq">${si + 1}</td><td>${lessonDisplayName(l)}</td><td>${l.date}</td><td>${weekdayLabel(l.date)}</td><td>${l.time}</td><td class="stat-note">${l.skipReason || '—'}${l.skipDest ? '｜' + l.skipDest : ''}</td><td><div class="mini-actions"><button class="small-btn" onclick="restoreSkippedLesson('${l.id}')">恢复本节</button><button class="small-btn" onclick="openRescheduleLesson('${l.id}')">先调时间</button></div></td></tr>`).join('')}</tbody></table></div>`;
   }
   content.innerHTML = `<div class="card"><div class="section-head"><h2>${title}</h2><div class="mini-actions">${viewTabs}${nav}</div></div>
     <div class="section-head" style="margin-bottom:10px"><span class="badge purple">课程在「我的班级」点排课后自动进入此处；点「同步」后才会出现在排课首页</span>${draftCount ? `<span class="badge orange">${draftCount} 节待同步</span>` : ''}</div>
@@ -1519,7 +1594,7 @@ function renderMonthView(mine) {
   for (let i = 0; i < startDow; i++) cells.push(null);
   for (let d = 1; d <= daysInMonth; d++) cells.push(`${y}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`);
   while (cells.length % 7 !== 0) cells.push(null);
-  const today = new Date().toISOString().slice(0, 10);
+  const today = todayLocal();
   const head = ['周一', '周二', '周三', '周四', '周五', '周六', '周日'].map(n => `<div class="m-head">${n}</div>`).join('');
   const grid = cells.map(date => {
     if (!date) return '<div class="m-cell empty"></div>';
@@ -1655,19 +1730,19 @@ function attendance() {
     </div>`;
   if (attendanceTab === 'pending') {
     // pending list
-    html += `<div class="section-head" style="margin-top:8px"><h3>待点名课程 ${pageTitle()}</h3><span class="stat-note" style="color:#e0564a">只显示当前视图范围内的签到课程</span></div><div class="table-wrap"><table class="att-table"><thead><tr><th>课程</th><th>日期</th><th>星期</th><th>上课时间</th><th>学生</th><th>操作</th></tr></thead><tbody>${pending.map(l => {
-      return `<tr><td>${l.title}</td><td>${l.date}</td><td>${weekdayLabel(l.date)}</td><td>${l.time}</td><td>${lessonStudentIds(l).map(studentName).join('、') || '未分配'}</td><td><div class="mini-actions"><button class="small-btn success" onclick="openAttendance('${l.id}')">签到点名</button><button class="small-btn" onclick="openRescheduleLesson('${l.id}')">本节调课</button><button class="small-btn warn" onclick="skipLesson('${l.id}')">本节停课</button></div></td></tr>`;
-    }).join('') || '<tr><td colspan="6">暂无待点名课程</td></tr>'}</tbody></table></div>`;
+    html += `<div class="section-head" style="margin-top:8px"><h3>待点名课程 ${pageTitle()}</h3><span class="stat-note" style="color:#e0564a">只显示当前视图范围内的签到课程</span></div><div class="table-wrap"><table class="att-table"><thead><tr><th style="width:48px">序号</th><th>课程</th><th>日期</th><th>星期</th><th>上课时间</th><th>学生</th><th>操作</th></tr></thead><tbody>${pending.map((l, pi) => {
+      return `<tr><td class="seq">${pi + 1}</td><td>${l.title}</td><td>${l.date}</td><td>${weekdayLabel(l.date)}</td><td>${l.time}</td><td>${lessonStudentIds(l).map(studentName).join('、') || '未分配'}</td><td><div class="mini-actions"><button class="small-btn success" onclick="openAttendance('${l.id}')">签到点名</button><button class="small-btn" onclick="openRescheduleLesson('${l.id}')">本节调课</button><button class="small-btn warn" onclick="skipLesson('${l.id}')">本节停课</button></div></td></tr>`;
+    }).join('') || '<tr><td colspan="7">暂无待点名课程</td></tr>'}</tbody></table></div>`;
   } else {
     // completed list
-    html += `<div class="section-head" style="margin-top:8px"><h3>已点名课程（${done.length}）</h3></div><div class="table-wrap"><table class="att-table"><thead><tr><th>课程</th><th>日期</th><th>星期</th><th>上课时间</th><th>学生上课情况</th><th>操作</th></tr></thead><tbody>${done.map(l => {
+    html += `<div class="section-head" style="margin-top:8px"><h3>已点名课程（${done.length}）</h3></div><div class="table-wrap"><table class="att-table"><thead><tr><th style="width:48px">序号</th><th>课程</th><th>日期</th><th>星期</th><th>上课时间</th><th>学生上课情况</th><th>操作</th></tr></thead><tbody>${done.map((l, di) => {
       const rows = lessonStudentIds(l).map(sid => {
         const s = data.students.find(x => x.id === sid);
         const reason = l.attendance?.[sid] === 'leave' && l.leaveReason?.[sid] ? ` <span class="stat-note">（${l.leaveReason[sid]}）</span>` : '';
         return `<div class="ledger-row">${s?.name || sid}：${statusBadgeHtml(l.attendance?.[sid])}${reason}</div>`;
       }).join('');
-      return `<tr><td>${l.title}</td><td>${l.date}</td><td>${weekdayLabel(l.date)}</td><td>${l.time}</td><td>${rows}</td><td><div class="mini-actions"><span class="badge green">完成</span><button class="small-btn" onclick="openAttendance('${l.id}')">编辑</button></div></td></tr>`;
-    }).join('') || '<tr><td colspan="6">暂无已点名课程</td></tr>'}</tbody></table></div>`;
+      return `<tr><td class="seq">${di + 1}</td><td>${l.title}</td><td>${l.date}</td><td>${weekdayLabel(l.date)}</td><td>${l.time}</td><td>${rows}</td><td><div class="mini-actions"><span class="badge green">完成</span><button class="small-btn" onclick="openAttendance('${l.id}')">编辑</button></div></td></tr>`;
+    }).join('') || '<tr><td colspan="7">暂无已点名课程</td></tr>'}</tbody></table></div>`;
   }
   html += '</div>';
   content.innerHTML = html;
@@ -1733,10 +1808,11 @@ function buildMyStudentsAgg() {
 window.exportMyStudentsCsv = function() {
   const rows = buildMyStudentsAgg();
   if (rows.length === 0) return toast('暂无学生可导出');
-  const body = [['学生姓名', '课程（班级）', '星期', '上课时间', '累计上课次数', '请假次数']];
+  const body = [['序号', '学生姓名', '课程（班级）', '星期', '上课时间', '累计上课次数', '请假次数']];
+  let seq = 0;
   rows.forEach(r => {
-    if (!r.entries.length) body.push([r.name, '未排课', '', '', r.present, r.leave]);
-    r.entries.forEach(e => body.push([r.name, e.name, e.weekday || '未排课', e.time || '—', e.present, e.leave]));
+    if (!r.entries.length) { seq += 1; body.push([seq, r.name, '未排课', '', '', r.present, r.leave]); }
+    r.entries.forEach(e => { seq += 1; body.push([seq, r.name, e.name, e.weekday || '未排课', e.time || '—', e.present, e.leave]); });
   });
   downloadCsv(`我的学生_${teacherName(currentTeacherId)}.csv`, body[0], body.slice(1));
 };
@@ -1745,10 +1821,10 @@ function myStudents() {
   // 本人带的学生：来自本人班级；上课/请假次数来自签到点名（全部本人已排课次的 attendance）
   // 常规班级一行，每节加课单独一行；周几上课只显周几不显时间
   const rows = buildMyStudentsAgg();
-  const rowsHtml = rows.map(r => {
+  const rowsHtml = rows.map((r, ri) => {
     const entries = r.entries.length ? r.entries : [{ kind: 'course', name: '未排课', weekday: '', time: '', present: r.present, leave: r.leave }];
     const first = entries[0];
-    const head = `<td rowspan="${entries.length}"><strong>${r.name}</strong></td>`;
+    const head = `<td rowspan="${entries.length}" class="seq">${ri + 1}</td><td rowspan="${entries.length}"><strong>${r.name}</strong></td>`;
     return entries.map((e, i) => {
       const cls = e.kind === 'extra' ? 'extra-row' : '';
       return `<tr class="stu-entry-row ${cls}" data-name="${r.name}">${i === 0 ? head : ''}
@@ -1762,7 +1838,7 @@ function myStudents() {
   }).join('');
   content.innerHTML = `<div class="card">
     <div class="section-head"><h3>我的学生</h3><div class="mini-actions"><input type="search" id="myStudentSearch" placeholder="输入学生姓名筛选" style="max-width:240px" /><button class="small-btn" onclick="exportMyStudentsCsv()">导出 Excel</button></div></div>
-    <div class="table-wrap"><table><thead><tr><th>学生姓名</th><th>课程（班级）</th><th>星期</th><th>上课时间</th><th>累计上课次数</th><th>请假次数</th></tr></thead><tbody>${rowsHtml || '<tr><td colspan="6" class="empty">暂无学生，可在我的班级录入学生</td></tr>'}</tbody></table></div>
+    <div class="table-wrap"><table><thead><tr><th style="width:48px">序号</th><th>学生姓名</th><th>课程（班级）</th><th>星期</th><th>上课时间</th><th>累计上课次数</th><th>请假次数</th></tr></thead><tbody>${rowsHtml || '<tr><td colspan="7" class="empty">暂无学生，可在我的班级录入学生</td></tr>'}</tbody></table></div>
     <p class="stat-note" style="margin-top:10px">上课次数、请假次数来自签到点名记录；加课单独成行。</p>
   </div>`;
   const search = document.getElementById('myStudentSearch');
@@ -1863,7 +1939,7 @@ function renderLedgerByCourse(myCourses) {
       });
     });
     let cPresent = 0, cLeave = 0;
-    const rows = courseLessons.map(l => {
+    const rows = courseLessons.map((l, li) => {
       const lessonSids = lessonStudentIds(l);
       const studentCells = lessonSids.map(sid => {
         const s = data.students.find(x => x.id === sid);
@@ -1878,11 +1954,11 @@ function renderLedgerByCourse(myCourses) {
       const p = lessonSids.filter(sid => l.attendance?.[sid] === 'present').length;
       const lv = lessonSids.filter(sid => l.attendance?.[sid] === 'leave').length;
       cPresent += p; cLeave += lv;
-      return `<tr><td><strong>${course.name}</strong></td><td>${studentNames || '—'}</td><td class="schedule-date">${l.date}</td><td class="schedule-time">${l.time}</td><td>${studentCells || '—'}</td><td><span class="badge green">${p} 次</span></td><td><span class="badge orange">${lv} 次</span></td><td><button class="small-btn" onclick="openAttendance('${l.id}')">编辑</button></td></tr>`;
-    }).join('') || '<tr><td colspan="8">该班级在所选时间范围内暂无上课记录</td></tr>';
+      return `<tr><td class="seq">${li + 1}</td><td><strong>${course.name}</strong></td><td>${studentNames || '—'}</td><td class="schedule-date">${l.date}</td><td class="schedule-time">${l.time}</td><td>${studentCells || '—'}</td><td><span class="badge green">${p} 次</span></td><td><span class="badge orange">${lv} 次</span></td><td><button class="small-btn" onclick="openAttendance('${l.id}')">编辑</button></td></tr>`;
+    }).join('') || '<tr><td colspan="9">该班级在所选时间范围内暂无上课记录</td></tr>';
     totalPresent += cPresent; totalLeave += cLeave;
     return `<div class="section-head" style="margin-top:14px"><h3>${course.name}</h3><div class="mini-actions"><span class="badge blue">${courseLessons.length} 次课</span><span class="badge green">上课 ${cPresent} 次</span><span class="badge orange">请假 ${cLeave} 次</span><button class="small-btn" onclick="exportLedgerCsv('${course.id}')">导出 Excel</button></div></div>
-      <div class="table-wrap"><table><thead><tr><th>班级</th><th>学生</th><th>日期</th><th>时间</th><th>学生考勤（上课/请假/未点名）＋累计</th><th>上课次数</th><th>请假次数</th><th>操作</th></tr></thead><tbody>${rows}</tbody></table></div>`;
+      <div class="table-wrap"><table><thead><tr><th style="width:48px">序号</th><th>班级</th><th>学生</th><th>日期</th><th>时间</th><th>学生考勤（上课/请假/未点名）＋累计</th><th>上课次数</th><th>请假次数</th><th>操作</th></tr></thead><tbody>${rows}</tbody></table></div>`;
   }).join('');
 
   return `<div class="section-head" style="margin-top:8px"><h3>按班级看出勤</h3><div class="mini-actions"><span class="badge green">合计上课 ${totalPresent} 次</span><span class="badge orange">合计请假 ${totalLeave} 次</span></div></div>${blocks}`;
@@ -1909,14 +1985,14 @@ function renderLedgerByStudent() {
       else if (att === 'leave') lv++;
     });
     present += p; leave += lv;
-    const detail = myLessons.map(l => {
+    const detail = myLessons.map((l, li) => {
       const att = l.attendance?.[sid];
       const reason = att === 'leave' ? (l.leaveReason?.[sid] || '') : '';
       const cname = l.kind === 'extra' ? (l.title || '额外课') : courseName(l.courseId);
-      return `<tr><td><strong>${student?.name || sid}</strong></td><td>${cname}</td><td class="schedule-date">${l.date}</td><td class="schedule-time">${l.time}</td><td>${statusBadgeHtml(att)}</td><td>${reason || '—'}</td><td><button class="small-btn" onclick="openAttendance('${l.id}')">编辑</button></td></tr>`;
-    }).join('') || '<tr><td colspan="7">该学生在所选时间范围内暂无上课记录</td></tr>';
+      return `<tr><td class="seq">${li + 1}</td><td><strong>${student?.name || sid}</strong></td><td>${cname}</td><td class="schedule-date">${l.date}</td><td class="schedule-time">${l.time}</td><td>${statusBadgeHtml(att)}</td><td>${reason || '—'}</td><td><button class="small-btn" onclick="openAttendance('${l.id}')">编辑</button></td></tr>`;
+    }).join('') || '<tr><td colspan="8">该学生在所选时间范围内暂无上课记录</td></tr>';
     return `<div class="section-head" style="margin-top:14px"><h3>${student?.name || sid} 的出勤记录</h3><div class="mini-actions"><span class="badge green">上课 ${p} 次</span><span class="badge orange">请假 ${lv} 次</span><button class="small-btn" onclick="exportStudentLedgerCsv('${sid}')">导出 Excel</button></div></div>
-      <div class="table-wrap"><table><thead><tr><th>学生</th><th>班级</th><th>日期</th><th>时间</th><th>考勤</th><th>请假理由</th><th>操作</th></tr></thead><tbody>${detail}</tbody></table></div>`;
+      <div class="table-wrap"><table><thead><tr><th style="width:48px">序号</th><th>学生</th><th>班级</th><th>日期</th><th>时间</th><th>考勤</th><th>请假理由</th><th>操作</th></tr></thead><tbody>${detail}</tbody></table></div>`;
   }).join('');
   return `<div class="section-head" style="margin-top:8px"><h3>按学生看出勤</h3><div class="mini-actions"><span class="badge green">合计上课 ${present} 次</span><span class="badge orange">合计请假 ${leave} 次</span></div></div>${rowsHtml}`;
 }
@@ -2395,7 +2471,7 @@ function readImportFile(file) {
       importRows = parseImportAoa(aoa);
       const ok = importRows.length;
       $('#importPreview').innerHTML = `<div class="stat-note" style="${ok ? 'color:#16a34a' : 'color:#c0392b'}">${ok ? `已解析 ${ok} 行，可预览下方；点「确认导入并建班」。` : '未解析到有效行，请检查列名与格式。'}</div>` +
-        (ok ? `<table class="ledger-table"><thead><tr><th>班级</th><th>日期</th><th>时间</th><th>教室</th><th>重复</th><th>星期</th><th>学生</th></tr></thead><tbody>${importRows.map(r => `<tr><td>${r.name}</td><td>${r.date}</td><td>${r.start}-${r.end}</td><td>${r.room}</td><td>${r.repeatMode}</td><td>${(r.weekdays || []).map(d => WEEKDAY_NAMES[d]).join('、') || '—'}</td><td>${r.studentNames.join('、')}</td></tr>`).join('')}</tbody></table>` : '');
+        (ok ? `<table class="ledger-table"><thead><tr><th style="width:48px">序号</th><th>班级</th><th>日期</th><th>时间</th><th>教室</th><th>重复</th><th>星期</th><th>学生</th></tr></thead><tbody>${importRows.map((r, ii) => `<tr><td class="seq">${ii + 1}</td><td>${r.name}</td><td>${r.date}</td><td>${r.start}-${r.end}</td><td>${r.room}</td><td>${r.repeatMode}</td><td>${(r.weekdays || []).map(d => WEEKDAY_NAMES[d]).join('、') || '—'}</td><td>${r.studentNames.join('、')}</td></tr>`).join('')}</tbody></table>` : '');
     } catch (err) {
       $('#importPreview').innerHTML = `<div style="color:#c0392b">文件读取失败：${err.message}</div>`;
     }
@@ -2508,7 +2584,7 @@ window.openClassForm = function(courseId) {
     const checked = defWeekdays.includes(d) ? 'checked' : '';
     return `<label class="wd-chip"><input type="checkbox" value="${d}" data-wd ${checked}><span>${WEEKDAY_NAMES[d]}</span></label>`;
   }).join('');
-  const defStartDate = editing?.startDate || editingLesson?.date || new Date().toISOString().slice(0, 10);
+  const defStartDate = editing?.startDate || editingLesson?.date || todayLocal();
   const defEndDate = editing?.endDate || '';
   const defTotal = editing?.totalSessions || 20;
   openModal(editing ? '编辑班级' : '新建班级（老师）', `
@@ -2693,7 +2769,7 @@ window.openScheduleLesson = function(courseId) {
   }
   openModal(`排课 · ${course.name}`, `
     <div class="field"><label>班级</label><input value="${course.name}（${teacherName(course.teacherId)}）" disabled /></div>
-    <div class="field"><label>上课日期</label><input id="sc-date" type="date" value="${new Date().toISOString().slice(0, 10)}" /></div>
+    <div class="field"><label>上课日期</label><input id="sc-date" type="date" value="${todayLocal()}" /></div>
     <div class="field"><label>上课时间（下拉选择，分钟每 5 分钟一档）</label>
       <div class="wheel-row"><span class="wheel-label">开始</span>${wheelTimeHtml('sc-start', '19:00')}<span class="wheel-label">至</span>${wheelTimeHtml('sc-end', '20:30')}</div>
     </div>
@@ -2852,7 +2928,7 @@ window.openExtraLesson = function(editLesson, presetCourseId) {
     .join('');
   const existing = data.students.map(s => `<label class="pick-row"><input type="checkbox" value="${s.id}" data-ex-student ${l && (l.studentIds || []).includes(s.id) ? 'checked' : ''}><span class="pick-name">${s.name}</span></label>`).join('');
   const [es, ee] = (l?.time || '19:00-20:30').split('-');
-  const defStartDate = l?.date || new Date().toISOString().slice(0, 10);
+  const defStartDate = l?.date || todayLocal();
   const placeholderTitle = l?.title || `例如：${data.courses.find(c=>c.id===presetCourseId)?.name || '本班'} 额外加一节复习`;
   const repeatMode = l?.repeatMode || 'once';
   const exWeekdays = Array.isArray(l?.weekdays) ? l.weekdays : [];
@@ -3052,6 +3128,12 @@ $('#gatePasscode')?.addEventListener('keydown', e => { if (e.key === 'Enter') su
   }
   // 云端拉取完成后，若云端更新则自动刷新界面
   pullCloud();
+  // 联网后自动补传断网期间暂存的改动
+  if (typeof window !== 'undefined' && window.addEventListener) {
+    window.addEventListener('online', () => { flushPendingOffline(); });
+  }
+  // 启动时若有上次断网遗留的暂存，联网后补传
+  if (pendingOfflineJson) flushPendingOffline();
   // 注册 Service Worker，支持添加到主屏幕后 standalone 离线打开外壳
   if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator && location.protocol.startsWith('http')) {
     navigator.serviceWorker.register('sw.js').catch(() => {});
