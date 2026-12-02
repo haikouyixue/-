@@ -451,6 +451,36 @@ function weekdayShortPickText(weekdays) {
   return order.filter(d => weekdays.includes(d)).map(d => WEEKDAY_SHORT[d]).join('、');
 }
 function shortDayName(full) { return full ? full.replace(/^周/, '') : ''; }
+
+// 班级排序键：学段（小学→初中→高中）→ 年级 → 册次（上册先于下册）→ 首节课时间。
+// 用于「我的班级」分区、排课汇总条、按班级看出勤等列表统一排序。
+function courseSortKey(course) {
+  const name = course.name || '';
+  // 学段：小学 0 / 初中 1 / 高中 2 / 其他 9
+  let stage = 9;
+  if (/小学|一年级|二年级|三年级|四年级|五年级|六年级/.test(name)) stage = 0;
+  else if (/初中|初一|初二|初三|七年级|八年级|九年级/.test(name)) stage = 1;
+  else if (/高中|高一|高二|高三|十年级|十一年级|十二年级/.test(name)) stage = 2;
+  // 年级数字：初一/初二/初三 = 1/2/3；高一/高二/高三 = 1/2/3；小学一~六年级
+  let grade = 99;
+  const g = name.match(/([一二三四五六七八九十\d])\s*年级|(初一|初二|初三|高一|高二|高三)/);
+  if (g) {
+    const map = { '一': 1, '二': 2, '三': 3, '四': 4, '五': 5, '六': 6, '七': 7, '八': 8, '九': 9, '十': 10, '初一': 1, '初二': 2, '初三': 3, '高一': 1, '高二': 2, '高三': 3 };
+    grade = map[g[1] || g[2]] ?? 99;
+  }
+  // 册次：上册 0 / 下册 1 / 无册次 5
+  let book = 5;
+  if (/上册|上卷|第一册|上/.test(name) && !/下册/.test(name)) book = 0;
+  else if (/下册|下卷|第二册|下/.test(name)) book = 1;
+  // 首节课时间（无时间排最后）
+  const first = data.lessons
+    .filter(l => l.courseId === course.id && l.scheduled && !l.skipped)
+    .sort((a, b) => a.date.localeCompare(b.date) || a.time.localeCompare(b.time))[0];
+  const time = first ? `${first.date} ${first.time}` : '9999-12-31 23:59';
+  return [stage, grade, book, time, name].map(x => String(x).padStart(6, '0')).join('|');
+}
+function byCourseOrder(a, b) { return courseSortKey(a).localeCompare(courseSortKey(b)); }
+
 function courseRuleText(course) {
   const range = `${course.startDate} 至 ${course.endDate || '—'}`;
   const skip = (course.excludeDates && course.excludeDates.length) ? `｜已跳过 ${course.excludeDates.length} 天` : '';
@@ -572,6 +602,59 @@ function openModal(title, body) {
 }
 function closeModal() { modal.classList.remove('show'); modal.setAttribute('aria-hidden', 'true'); }
 $('#modal').addEventListener('click', (e) => { if (e.target.dataset.close !== undefined) closeModal(); });
+
+// 新建学生小弹窗：独立于主 modal，确认后才把学生加入对应表单的勾选列表并自动勾选
+const miniModal = document.getElementById('miniModal');
+function openMiniModal(title, body) {
+  $('#miniModalTitle').textContent = title;
+  $('#miniModalBody').innerHTML = body;
+  miniModal.classList.add('show');
+  miniModal.setAttribute('aria-hidden', 'false');
+  const inp = $('#miniModalBody input[type=text], #miniModalBody input[type=date]');
+  setTimeout(() => inp?.focus(), 30);
+}
+function closeMiniModal() { miniModal.classList.remove('show'); miniModal.setAttribute('aria-hidden', 'true'); }
+miniModal.addEventListener('click', (e) => { if (e.target.dataset.miniClose !== undefined) closeMiniModal(); });
+
+// 在指定表单的学生勾选列表里追加一名新学生并自动勾选
+function appendPickStudent(prefix, sid, name, extraAttr = '') {
+  const list = document.getElementById(`${prefix}-students`);
+  if (!list) return;
+  const row = document.createElement('label');
+  row.className = 'pick-row';
+  row.innerHTML = `<input type="checkbox" value="${sid}" data-${prefix}-student ${extraAttr} checked><span class="pick-name">${name}</span>`;
+  list.appendChild(row);
+}
+// 新建学生弹窗确认：prefix=tc（班级表单）/ ex（加课弹窗）
+window.confirmNewStudent = function(prefix) {
+  const name = document.getElementById('mini-new-student-name')?.value.trim();
+  if (!name) return toast('请填写学生姓名');
+  const sid = 's' + Date.now() + Math.floor(Math.random() * 100000);
+  const firstDate = document.getElementById('mini-new-student-date')?.value || '';
+  data.students.push(createStudent(name, { id: sid, firstDate }));
+  // 班级表单：编辑已排课班级时登记首次上课日期；加课弹窗无此日期字段
+  if (prefix === 'tc') {
+    appendPickStudent('tc', sid, name, 'data-student');
+  } else {
+    appendPickStudent('ex', sid, name, 'data-ex-student');
+  }
+  closeMiniModal();
+  toast(`已添加学生「${name}」，已自动勾选`);
+};
+// 打开新建学生弹窗：prefix=tc / ex；仅班级表单编辑已排课班级时显示首次上课日期
+window.openNewStudentModal = function(prefix) {
+  const showDate = (prefix === 'tc' && typeof tcFormEditing !== 'undefined' && tcFormEditing);
+  const dateField = showDate
+    ? `<div class="field"><label>本班级首次上课日期（半路加入的学生填其第一次来上课的日期）</label><input id="mini-new-student-date" type="date" /></div>`
+    : '';
+  openMiniModal('新建学生', `
+    <div class="field"><label>学生姓名</label><input id="mini-new-student-name" type="text" placeholder="例如：王小明" /></div>
+    ${dateField}
+    <div class="mini-actions" style="margin-top:14px;justify-content:flex-end">
+      <button class="small-btn" data-mini-close>取消</button>
+      <button class="primary" onclick="confirmNewStudent('${prefix}')">确认添加</button>
+    </div>`);
+};
 
 function renderNav() {
   $('#roleEyebrow').textContent = '老师工作台';
@@ -706,8 +789,8 @@ function periodBlock(l, showSync) {
   }
   // 本人课：淡蓝底 + 深色加粗班级名凸显；其他老师课：统一淡灰底 + 统一灰色班级名（不再按班彩色）
   const mine = isMineLesson(l);
-  const bg = mine ? '#e8f0fe' : '#eef0f3';
-  const nameColor = mine ? '#1d4ed8' : '#5b6472';
+  const bg = mine ? '#cfe0ff' : '#eef0f3';
+  const nameColor = mine ? '#1e3a8a' : '#5b6472';
   const name = lessonDisplayName(l);
   const syncBtn = showSync
     ? (l.published
@@ -1058,9 +1141,9 @@ function myClasses() {
   const dueLessons = c => lessonsOf(c).filter(l => l.scheduled && !l.skipped && l.kind !== 'extra');
   // 已上完：存在应上节，且全部完成点名（含调课改期后的实际节）
   const isFinished = c => { const due = dueLessons(c); return due.length > 0 && due.every(l => l.status === 'completed'); };
-  const unscheduled = mine.filter(c => dueLessons(c).length === 0).sort(byTime);
-  const finished = mine.filter(c => isFinished(c)).sort(byTime);
-  const scheduled = mine.filter(c => dueLessons(c).length > 0 && !isFinished(c)).sort(byTime);
+  const unscheduled = mine.filter(c => dueLessons(c).length === 0).sort(byCourseOrder);
+  const finished = mine.filter(c => isFinished(c)).sort(byCourseOrder);
+  const scheduled = mine.filter(c => dueLessons(c).length > 0 && !isFinished(c)).sort(byCourseOrder);
 
   // 单张班级卡片：标题行（勾选方块 + 班名 + 老师科目 + 学生名单 + 展开箭头），展开后分「课次安排」「加时课」
   const renderCard = (c, idx) => {
@@ -1258,10 +1341,17 @@ function scheduleSummaryHtml(mine) {
   const done = shown.filter(l => l.status === 'completed').length;
   const pending = total - done;
 
-  // 各班级排行（仅全部班级时展示）
+  // 各班级排行（仅全部班级时展示）：按学段→年级→册次→时间排序，额外课排最后
   let bars = '';
   if (!summaryCourseId) {
-    const entries = Object.entries(groups).sort((a, b) => b[1].total - a[1].total);
+    const entries = Object.entries(groups).sort((a, b) => {
+      const ca = data.courses.find(c => c.id === a[0]);
+      const cb = data.courses.find(c => c.id === b[0]);
+      if (!ca && !cb) return a[0].localeCompare(b[0]);
+      if (!ca) return 1;
+      if (!cb) return -1;
+      return byCourseOrder(ca, cb);
+    });
     const max = Math.max(1, ...entries.map(e => e[1].total));
     bars = `<div class="summary-bars">${entries.map(([k, g]) => {
       const pct = Math.round(g.total / max * 100);
@@ -1618,7 +1708,7 @@ function myStudents() {
 }
 
 function lessonData() {
-  const myCourses = data.courses.filter(c => c.teacherId === currentTeacherId);
+  const myCourses = data.courses.filter(c => c.teacherId === currentTeacherId).sort(byCourseOrder);
   // 本老师名下全部学生（按学生视角用）
   const allMyStudentIds = new Set();
   myCourses.forEach(c => (c.students || []).forEach(sid => allMyStudentIds.add(sid)));
@@ -1678,9 +1768,9 @@ window.setLedgerMode = function(mode) {
 // 按班级看出勤：选定班级后逐次课显示日期/时间/每生考勤/累计
 function renderLedgerByCourse(myCourses) {
   // 选定班级只看该班；未选则列出本老师全部班级（与按学生看出勤一致）
-  const targets = ledgerCourseId
+  const targets = (ledgerCourseId
     ? myCourses.filter(c => c.id === ledgerCourseId)
-    : myCourses;
+    : myCourses).sort(byCourseOrder);
   if (!targets.length) return '<div class="empty">暂无可查看的班级，先在「我的班级」新建并排课</div>';
 
   let totalPresent = 0, totalLeave = 0;
@@ -2351,7 +2441,7 @@ window.openClassForm = function(courseId) {
     <div class="field"><label>班级名称（课程科目，如：高一培优班）</label><input id="tc-name" placeholder="例如：高一培优班" value="${editing ? editing.name : ''}" /></div>
     <div class="field"><label>重复方式</label><select id="tc-repeatMode" onchange="toggleRepeatMode()">
       <option value="once" ${mode === 'once' ? 'selected' : ''}>单次（只上这一次）</option>
-      <option value="weekly" ${mode === 'weekly' ? 'selected' : ''}>每周（勾选上课星期，可一三五 / 二四六任意组合）</option>
+      <option value="weekly" ${mode === 'weekly' ? 'selected' : ''}>每周</option>
     </select></div>
     <div class="field" id="tc-weekdaysBox" style="display:${mode === 'weekly' ? 'block' : 'none'}"><label>上课星期（勾选本周固定上课的星期）</label><div class="wd-pick">${weekdayPick}</div></div>
     <div class="field"><label>首次上课日期</label><input id="tc-date" type="date" value="${defStartDate}" /></div>
@@ -2361,7 +2451,7 @@ window.openClassForm = function(courseId) {
     <div class="field" id="tc-endDateBox" style="display:${mode === 'weekly' ? 'block' : 'none'}"><label>结课截止日期（重复到此日为止）</label><input id="tc-endDate" type="date" value="${defEndDate}" /></div>
     <div class="field"><label>教室</label><select id="tc-room">${roomOptions(editing ? (editing.room || '') : '')}</select></div>
     <div class="field"><label>班级学生（勾选本班学生）</label>
-      <div class="pick-toolbar"><input type="search" id="tc-student-search" placeholder="搜索学生姓名" oninput="filterPickList('tc')" /><button class="small-btn" type="button" onclick="addTcStudentRow()">＋ 新建学生</button></div>
+      <div class="pick-toolbar"><input type="search" id="tc-student-search" placeholder="搜索学生姓名" oninput="filterPickList('tc')" /><button class="small-btn" type="button" onclick="openNewStudentModal('tc')">＋ 新建学生</button></div>
       <div id="tc-students" class="pick-list">${existing}</div>
     </div>
     <button class="primary" onclick="saveTeacherClass('${courseId || ''}')">保存班级信息（暂不排课）</button>`);
@@ -2380,23 +2470,7 @@ window.toggleRepeatMode = function(prefix) {
   if (totalBox) totalBox.style.display = 'none';
 };
 window.toggleExRepeatMode = function() { toggleRepeatMode('ex'); };
-// 表单内追加一行新学生输入框（班级表单与加课表单共用）
-window.addStudentRow = function(prefix, cls) {
-  const p = prefix || 'tc';
-  const box = $(`#${p}-students`);
-  if (!box) return;
-  const row = document.createElement('div');
-  row.className = `field ${cls || `${p}-new-student`}`;
-  // 仅在「编辑已排课班级」时，现场新建学生才登记首次上课日期（区分半路加入）；新建班级、加课插班均不显示
-  const dateField = (p === 'tc' && tcFormEditing)
-    ? `<label>本班级首次上课日期（半路加入的学生填其第一次来上课的日期）</label><input class="tc-new-student-date" type="date" />`
-    : '';
-  row.innerHTML = `<label>新学生姓名</label><input class="${p}-new-student-name" placeholder="例如：王小明" />${dateField}`;
-  // 新行插到学生列表上方（工具栏之下），避免滚到列表底部再找输入框
-  box.parentNode.insertBefore(row, box);
-};
-window.addTcStudentRow = function() { addStudentRow('tc', 'tc-new-student'); };
-window.addExStudentRow = function() { addStudentRow('ex'); };
+// 表单内追加新学生已改为「新建学生弹窗」确认后入列（见 openNewStudentModal / confirmNewStudent）
 // 学生勾选列表的姓名搜索过滤（班级表单 tc / 加课表单 ex 共用）
 window.filterPickList = function(prefix) {
   const kw = document.getElementById(`${prefix}-student-search`)?.value.trim().toLowerCase();
@@ -2424,15 +2498,7 @@ window.saveTeacherClass = function(courseId) {
   const time = `${start}-${end}`;
   const repeat = repeatMode === 'weekly' ? 'weekly' : 'once';
   const picked = [...document.querySelectorAll('#tc-students input[data-student]:checked')].map(i => i.value);
-  const freshRows = [...document.querySelectorAll('.tc-new-student')]
-    .map(row => ({ name: row.querySelector('.tc-new-student-name')?.value.trim(), firstDate: row.querySelector('.tc-new-student-date')?.value || '' }))
-    .filter(r => r.name);
-  const freshIds = freshRows.map(r => {
-    const sid = 's' + Date.now() + Math.floor(Math.random() * 1000);
-    data.students.push(createStudent(r.name, { id: sid, firstDate: r.firstDate }));
-    return sid;
-  });
-  const studentIds = [...picked, ...freshIds];
+  const studentIds = picked;
   if (courseId) {
     const course = data.courses.find(c => c.id === courseId);
     if (!course) return toast('班级不存在');
@@ -2688,7 +2754,7 @@ function sourceLessonOptions(selectedId, courseId) {
 // 加课表单：editLesson 传入已存在课次用于回填，否则为空表单；presetCourseId 为预选班级
 window.openExtraLesson = function(editLesson, presetCourseId) {
   const l = editLesson || null;
-  const myCourses = data.courses.filter(c => c.teacherId === currentTeacherId);
+  const myCourses = data.courses.filter(c => c.teacherId === currentTeacherId).sort(byCourseOrder);
   const courseOptions = ['<option value="">不关联班级（单独点名这一节）</option>']
     .concat(myCourses.map(c => `<option value="${c.id}" ${l && l.courseId === c.id ? 'selected' : ''}>${c.name}（${(c.students || []).length} 名学生）</option>`))
     .join('');
@@ -2715,7 +2781,7 @@ window.openExtraLesson = function(editLesson, presetCourseId) {
     </div>
     <div class="field"><label>重复方式</label><select id="ex-repeatMode" onchange="toggleExRepeatMode()">
       <option value="once" ${repeatMode === 'once' ? 'selected' : ''}>单次（只上这一次）</option>
-      <option value="weekly" ${repeatMode === 'weekly' ? 'selected' : ''}>每周（勾选上课星期，可一三五 / 二四六任意组合）</option>
+      <option value="weekly" ${repeatMode === 'weekly' ? 'selected' : ''}>每周</option>
     </select></div>
     <div class="field" id="ex-weekdaysBox" style="display:${repeatMode === 'weekly' ? 'block' : 'none'}"><label>上课星期（勾选本周固定上课的星期）</label><div class="wd-pick">${exWeekdayPick}</div></div>
     <div class="field"><label>${l ? '上课日期' : '首次上课日期'}</label><input id="ex-date" type="date" value="${defStartDate}" /></div>
@@ -2725,7 +2791,7 @@ window.openExtraLesson = function(editLesson, presetCourseId) {
     <div class="field" id="ex-endDateBox" style="display:${repeatMode === 'weekly' ? 'block' : 'none'}"><label>结课截止日期（重复到此日为止）</label><input id="ex-endDate" type="date" value="${l?.endDate || ''}" /></div>
     <div class="field"><label>教室</label><select id="ex-room">${roomOptions(l?.room || '')}</select></div>
     <div class="field"><label>本节学生（勾选参加本节的学生）</label>
-      <div class="pick-toolbar"><input type="search" id="ex-student-search" placeholder="搜索学生姓名" oninput="filterPickList('ex')" /><input id="ex-new-student-name" class="ex-new-student-name" type="text" placeholder="新学生姓名（插班生）" /><button class="small-btn" type="button" onclick="addExStudentRow()">＋ 新建学生（插班生）</button></div>
+      <div class="pick-toolbar"><input type="search" id="ex-student-search" placeholder="搜索学生姓名" oninput="filterPickList('ex')" /><button class="small-btn" type="button" onclick="openNewStudentModal('ex')">＋ 新建学生（插班生）</button></div>
       <div id="ex-students" class="pick-list">${existing}</div>
     </div>
     <button class="primary" onclick="${saveBtn}">${l ? '保存修改' : '保存（自动进课表并可签到点名）'}</button>`);
@@ -2769,13 +2835,8 @@ window.saveExtraLesson = function(editLessonId) {
   if (exNeedsEnd && endDate < date) return toast('结课截止日期不能早于首次上课日期');
   const time = `${start}-${end}`;
   const picked = [...document.querySelectorAll('#ex-students input[data-ex-student]:checked')].map(i => i.value);
-  const freshNames = [...document.querySelectorAll('.ex-new-student-name')].map(i => i.value.trim()).filter(Boolean);
-  const freshIds = freshNames.map(n => {
-    const sid = 's' + Date.now() + Math.floor(Math.random() * 1000);
-    data.students.push(createStudent(n, { id: sid }));
-    return sid;
-  });
-  const studentIds = [...picked, ...freshIds];
+  const freshIds = [];
+  const studentIds = [...picked];
   if (!studentIds.length) return toast('请至少勾选或新建一名学生');
   // 场景 B：中途插班生——若关联了班级，现场新建的学生归入该班正式名单
   const course = data.courses.find(c => c.id === courseId);

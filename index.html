@@ -29,7 +29,7 @@
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="default" />
-  <link rel="stylesheet" href="styles.css?v=58" />
+  <link rel="stylesheet" href="styles.css?v=59" />
 </head>
 <body>
   <div class="app-shell" id="appShell" style="display:none">
@@ -127,8 +127,20 @@
   </div>
 
   <div id="toast" class="toast" role="status"></div>
+
+  <!-- 新建学生小弹窗（独立于主 modal，确认后才加入勾选列表） -->
+  <div class="modal-hidden" id="miniModal" aria-hidden="true">
+    <div class="modal-backdrop" data-mini-close></div>
+    <div class="modal-card mini-card">
+      <div class="modal-head">
+        <h2 id="miniModalTitle">新建学生</h2>
+        <button class="icon-btn" data-mini-close>×</button>
+      </div>
+      <div id="miniModalBody" class="modal-body"></div>
+    </div>
+  </div>
   <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/dist/umd/supabase.min.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js"></script>
-  <script src="app.js?v=58"></script>
+  <script src="app.js?v=59"></script>
 </body>
 </html>
