@@ -29,18 +29,20 @@
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="default" />
-  <link rel="stylesheet" href="styles.css?v=51" />
+  <link rel="stylesheet" href="styles.css?v=52" />
 </head>
 <body>
   <div class="app-shell" id="appShell" style="display:none">
-    <aside class="sidebar">
+    <aside class="sidebar" id="sidebar">
       <div class="brand">
         <div class="brand-mark">易学</div>
-        <div>
+        <div class="brand-text">
           <strong>海口易学</strong>
           <span>课时管理系统</span>
         </div>
+        <button class="sidebar-toggle" id="sidebarCollapse" title="收起侧栏" onclick="toggleSidebar()">≪</button>
       </div>
+      <button class="sidebar-toggle sidebar-expand" id="sidebarExpand" title="展开侧栏" onclick="toggleSidebar()">≫</button>
       <div class="role-switch">
         <label>当前老师</label>
         <div id="teacherSelect" class="readonly-line"></div>
@@ -128,6 +130,6 @@
   <div id="toast" class="toast" role="status"></div>
   <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/dist/umd/supabase.min.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js"></script>
-  <script src="app.js?v=51"></script>
+  <script src="app.js?v=52"></script>
 </body>
 </html>

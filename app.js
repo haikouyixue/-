@@ -329,6 +329,10 @@ let pageView = 'week';
 let pageWeekOffset = 0;
 let pageMonthCursor = new Date().toISOString().slice(0, 7);
 let pageYearCursor = new Date().getFullYear();
+// 签到点名页签：pending=待点名课程 | done=已点名课程
+let attendanceTab = 'pending';
+// 我的课表汇总区选中的班级（空=全部班级）
+let summaryCourseId = '';
 let detailTarget = null;
 let ledgerCourseId = null;
 let ledgerStudentId = ''; // 上课数据按学生筛选（空=全部学生）
@@ -833,10 +837,6 @@ function dashboard() {
         <div class="stat-label">在读学生</div><div class="stat-value">${data.students.length}</div><div class="stat-note">点击查看学生、家长与备注</div>
       </button>
     </div>
-    <div class="card period-overview">
-      <div class="section-head"><h3>固定上课时段</h3></div>
-      <div class="period-overview-list">${PERIOD_SLOTS.map(p => `<div class="period-overview-item"><span class="po-no">${p.no}</span><span class="po-time">${p.start}–${p.end}</span></div>`).join('')}</div>
-    </div>
     <div class="card">
       <div class="section-head"><h2>${pageTitle()}</h2><div class="mini-actions">${pendingSyncBtn}${pageViewTabs()}${pageNav()}</div></div>
       ${body}
@@ -1156,6 +1156,64 @@ function myClasses() {
   content.innerHTML = html;
 }
 
+// 我的课表：按当前周/月/年视图范围，统计各班级累计排课节数（已排除停课节）
+// 选班级后只看该班；空=全部班级合计，并附各班级节数排行
+function scheduleSummaryHtml(mine) {
+  const valid = mine.filter(l => !l.skipped);
+  const inRange = valid.filter(l => {
+    if (scheduleView === 'week') return new Set(weekDates(weekOffset)).has(l.date);
+    if (scheduleView === 'month') return l.date.startsWith(monthCursor);
+    return l.date.startsWith(String(yearCursor));
+  });
+  const keyOf = l => (l.kind === 'extra' || !l.courseId) ? '__extra__' : l.courseId;
+  const nameOf = key => key === '__extra__' ? '额外课' : courseName(key);
+  const groups = {};
+  inRange.forEach(l => {
+    const k = keyOf(l);
+    groups[k] = groups[k] || { total: 0, done: 0 };
+    groups[k].total++;
+    if (l.status === 'completed') groups[k].done++;
+  });
+  // 本人班级下拉（含额外课项）
+  const myCourses = data.courses.filter(c => c.teacherId === currentTeacherId);
+  const hasExtra = inRange.some(l => l.kind === 'extra' || !l.courseId);
+  const opts = [`<option value="" ${summaryCourseId === '' ? 'selected' : ''}>全部班级</option>`];
+  myCourses.forEach(c => opts.push(`<option value="${c.id}" ${summaryCourseId === c.id ? 'selected' : ''}>${c.name}</option>`));
+  if (hasExtra) opts.push(`<option value="__extra__" ${summaryCourseId === '__extra__' ? 'selected' : ''}>额外课</option>`);
+
+  const rangeLabel = scheduleView === 'week' ? weekLabel(weekOffset) : scheduleView === 'month' ? monthLabel() : `${yearCursor} 年`;
+  // 合计 / 选中班级
+  let shown = inRange;
+  if (summaryCourseId) shown = inRange.filter(l => keyOf(l) === summaryCourseId);
+  const total = shown.length;
+  const done = shown.filter(l => l.status === 'completed').length;
+  const pending = total - done;
+
+  // 各班级排行（仅全部班级时展示）
+  let bars = '';
+  if (!summaryCourseId) {
+    const entries = Object.entries(groups).sort((a, b) => b[1].total - a[1].total);
+    const max = Math.max(1, ...entries.map(e => e[1].total));
+    bars = `<div class="summary-bars">${entries.map(([k, g]) => {
+      const pct = Math.round(g.total / max * 100);
+      return `<div class="summary-bar-row"><span class="sbr-name">${nameOf(k)}</span><span class="sbr-track"><span class="sbr-fill" style="width:${pct}%"></span></span><span class="sbr-num">${g.total} 节${g.done ? `（已完成 ${g.done}）` : ''}</span></div>`;
+    }).join('') || '<div class="stat-note">本周期暂无排课节次</div>'}</div>`;
+  }
+
+  return `<div class="card summary-panel">
+    <div class="section-head"><h3>排课汇总统计</h3>
+      <select class="summary-select" onchange="setSummaryCourse(this.value)" aria-label="选择班级">${opts.join('')}</select>
+    </div>
+    <div class="summary-stats">
+      <div class="summary-range">${rangeLabel}</div>
+      <div class="summary-main"><span class="stat-value">${total}</span><span class="summary-unit">节</span></div>
+      <div class="summary-split"><span class="badge green">已完成 ${done}</span><span class="badge blue">待点名 ${pending}</span></div>
+    </div>
+    ${bars}
+  </div>`;
+}
+window.setSummaryCourse = function (v) { summaryCourseId = v; render(); };
+
 function mySchedule() {
   const dayNames = ['周一', '周二', '周三', '周四', '周五', '周六', '周日'];
   // 我的课表：本人带的课（本人班级课次）＋ 以本人为授课老师的额外课 ＋ 本人创建的额外课（即使点名其他老师授课）
@@ -1167,6 +1225,7 @@ function mySchedule() {
     return true;
   });
   const draftCount = mine.filter(l => !l.published && l.scheduled).length;
+  const summaryHtml = scheduleSummaryHtml(mine);
   const viewTabs = `
     <div class="view-tabs">
       <button class="small-btn ${scheduleView === 'week' ? 'active' : ''}" onclick="setScheduleView('week')">周视图</button>
@@ -1199,6 +1258,7 @@ function mySchedule() {
   }
   content.innerHTML = `<div class="card"><div class="section-head"><h2>${title}</h2><div class="mini-actions">${viewTabs}${nav}</div></div>
     <div class="section-head" style="margin-bottom:10px"><span class="badge purple">课程在「我的班级」点排课后自动进入此处；点「同步」后才会出现在排课首页</span>${draftCount ? `<span class="badge orange">${draftCount} 节待同步</span>` : ''}</div>
+    ${summaryHtml}
     ${body}
     ${skippedPanel}
   </div>`;
@@ -1355,22 +1415,37 @@ function attendance() {
   const pending = mine.filter(l => l.status !== 'completed' && l.scheduled);
   const done = mine.filter(l => l.status === 'completed');
   let html = `<div class="card"><div class="section-head"><div class="mini-actions"><span class="badge orange">上课自动累计课时，不扣课时；点错可点编辑修改</span></div></div>
-    <div class="section-head" style="margin-top:8px"><div class="mini-actions toolbar-row">${pageViewTabs()}${pageNav()}<button class="small-btn export-btn" onclick="exportAttendanceCsv()">导出 Excel</button></div></div>`;
-  // pending list
-  html += `<div class="section-head" style="margin-top:8px"><h3>待点名课程 ${pageTitle()}</h3><span class="stat-note" style="color:#e0564a">只显示当前视图范围内的签到课程</span></div><div class="table-wrap"><table><thead><tr><th>课程</th><th>日期</th><th>星期</th><th>上课时间</th><th>学生</th><th>操作</th></tr></thead><tbody>${pending.map(l => {
-    return `<tr><td>${l.title}</td><td>${l.date}</td><td>${weekdayLabel(l.date)}</td><td>${l.time}</td><td>${lessonStudentIds(l).map(studentName).join('、') || '未分配'}</td><td><div class="mini-actions"><button class="small-btn success" onclick="openAttendance('${l.id}')">签到点名</button><button class="small-btn" onclick="openRescheduleLesson('${l.id}')">本节调课</button><button class="small-btn warn" onclick="skipLesson('${l.id}')">本节停课</button></div></td></tr>`;
-  }).join('') || '<tr><td colspan="6">暂无待点名课程</td></tr>'}</tbody></table></div>`;
-  // completed list
-  html += `<div class="section-head" style="margin-top:20px"><h3>已点名课程（${done.length}）</h3></div><div class="table-wrap"><table><thead><tr><th>课程</th><th>日期</th><th>星期</th><th>上课时间</th><th>学生上课情况</th><th>操作</th></tr></thead><tbody>${done.map(l => {
-    const rows = lessonStudentIds(l).map(sid => {
-      const s = data.students.find(x => x.id === sid);
-      const reason = l.attendance?.[sid] === 'leave' && l.leaveReason?.[sid] ? ` <span class="stat-note">（${l.leaveReason[sid]}）</span>` : '';
-      return `<div class="ledger-row">${s?.name || sid}：${statusBadgeHtml(l.attendance?.[sid])}${reason}</div>`;
-    }).join('');
-    return `<tr><td>${l.title}</td><td>${l.date}</td><td>${weekdayLabel(l.date)}</td><td>${l.time}</td><td>${rows}</td><td><div class="mini-actions"><span class="badge green">完成</span><button class="small-btn" onclick="openAttendance('${l.id}')">编辑</button></div></td></tr>`;
-  }).join('') || '<tr><td colspan="6">暂无已点名课程</td></tr>'}</tbody></table></div></div>`;
+    <div class="section-head" style="margin-top:8px"><div class="mini-actions toolbar-row">${pageViewTabs()}${pageNav()}<button class="small-btn export-btn" onclick="exportAttendanceCsv()">导出 Excel</button></div></div>
+    <div class="view-tabs" style="margin:10px 0 4px">
+      <button class="small-btn ${attendanceTab === 'pending' ? 'active' : ''}" onclick="setAttendanceTab('pending')">待点名课程（${pending.length}）</button>
+      <button class="small-btn ${attendanceTab === 'done' ? 'active' : ''}" onclick="setAttendanceTab('done')">已点名课程（${done.length}）</button>
+    </div>`;
+  if (attendanceTab === 'pending') {
+    // pending list
+    html += `<div class="section-head" style="margin-top:8px"><h3>待点名课程 ${pageTitle()}</h3><span class="stat-note" style="color:#e0564a">只显示当前视图范围内的签到课程</span></div><div class="table-wrap"><table><thead><tr><th>课程</th><th>日期</th><th>星期</th><th>上课时间</th><th>学生</th><th>操作</th></tr></thead><tbody>${pending.map(l => {
+      return `<tr><td>${l.title}</td><td>${l.date}</td><td>${weekdayLabel(l.date)}</td><td>${l.time}</td><td>${lessonStudentIds(l).map(studentName).join('、') || '未分配'}</td><td><div class="mini-actions"><button class="small-btn success" onclick="openAttendance('${l.id}')">签到点名</button><button class="small-btn" onclick="openRescheduleLesson('${l.id}')">本节调课</button><button class="small-btn warn" onclick="skipLesson('${l.id}')">本节停课</button></div></td></tr>`;
+    }).join('') || '<tr><td colspan="6">暂无待点名课程</td></tr>'}</tbody></table></div>`;
+  } else {
+    // completed list
+    html += `<div class="section-head" style="margin-top:8px"><h3>已点名课程（${done.length}）</h3></div><div class="table-wrap"><table><thead><tr><th>课程</th><th>日期</th><th>星期</th><th>上课时间</th><th>学生上课情况</th><th>操作</th></tr></thead><tbody>${done.map(l => {
+      const rows = lessonStudentIds(l).map(sid => {
+        const s = data.students.find(x => x.id === sid);
+        const reason = l.attendance?.[sid] === 'leave' && l.leaveReason?.[sid] ? ` <span class="stat-note">（${l.leaveReason[sid]}）</span>` : '';
+        return `<div class="ledger-row">${s?.name || sid}：${statusBadgeHtml(l.attendance?.[sid])}${reason}</div>`;
+      }).join('');
+      return `<tr><td>${l.title}</td><td>${l.date}</td><td>${weekdayLabel(l.date)}</td><td>${l.time}</td><td>${rows}</td><td><div class="mini-actions"><span class="badge green">完成</span><button class="small-btn" onclick="openAttendance('${l.id}')">编辑</button></div></td></tr>`;
+    }).join('') || '<tr><td colspan="6">暂无已点名课程</td></tr>'}</tbody></table></div>`;
+  }
+  html += '</div>';
   content.innerHTML = html;
 }
+
+window.setAttendanceTab = function (t) { attendanceTab = t; render(); };
+// 侧栏折叠/展开：每次进入工作台默认展开，不记忆折叠状态
+window.toggleSidebar = function () {
+  const shell = document.getElementById('appShell');
+  if (shell) shell.classList.toggle('collapsed');
+};
 
 // 我的学生聚合：本人班级学生 + 已排课次出勤统计，供页面渲染与导出共用
 // 每个学生产出多条「条目」：常规班级一条，每节加课（extra）单独一条；每条带周几/时间/上课/请假
