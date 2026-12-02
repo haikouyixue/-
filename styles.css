@@ -161,6 +161,15 @@ button.primary.danger:hover { background: #a93226; }
   font-size: 11px; padding: 2px 9px; border-radius: 8px; cursor: pointer;
 }
 .pg-block .pb-sync button:hover { background: rgba(255,255,255,.3); }
+/* 周视图卡片底部单节操作按钮行（本节调课 / 本节停课） */
+.pg-block .pb-actions { margin-top: 6px; display: flex; gap: 6px; flex-wrap: wrap; }
+.pg-block .pb-actions .small-btn {
+  font-size: 11px; padding: 3px 9px; min-height: 0; border-radius: 8px;
+  background: rgba(255,255,255,.2); color: #fff; border-color: rgba(255,255,255,.45);
+}
+.pg-block .pb-actions .small-btn:hover { background: rgba(255,255,255,.35); color: #fff; }
+.small-btn.warn { color: #b45309; border-color: #fde68a; }
+.small-btn.warn:hover { background: #fef3c7; color: #b45309; }
 .pg-block.tinted { color: var(--text); }
 
 .week-grid { display: grid; grid-template-columns: repeat(7, 1fr); gap: 10px; }
