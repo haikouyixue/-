@@ -151,7 +151,7 @@ button.primary.danger:hover { background: #a93226; }
   padding: 8px 6px; text-align: center; display: flex; flex-direction: column; gap: 2px; justify-content: center;
 }
 .pg-axis .po-no { font-weight: 800; font-size: 15px; color: var(--text); }
-.pg-axis .po-time { color: var(--muted); font-size: 12px; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.pg-axis .po-time { color: var(--muted); font-weight: 700; font-size: 12px; white-space: nowrap; font-variant-numeric: tabular-nums; }
 .pg-cell {
   border-left: 1px solid var(--line); border-top: 1px dashed var(--line);
   min-height: 96px; padding: 6px; background: #fff;
@@ -185,6 +185,7 @@ button.primary.danger:hover { background: #a93226; }
 .pg-block.tinted .pb-sub { color: var(--muted); opacity: 1; }
 .pg-block.tinted .pb-sep { opacity: .5; }
 .pg-block.tinted.mine .pb-name { font-weight: 800; }
+.pg-block.tinted.mine .pb-sub { color: #3d63b8; }
 .pg-block.tinted.other .pb-name { font-weight: 600; }
 .pg-block.tinted .pb-sync button {
   border: 1px solid #c7d6f5; background: #fff; color: var(--primary);
@@ -246,6 +247,8 @@ button.primary.danger:hover { background: #a93226; }
 .stu-week-table { max-height: 340px; overflow: auto; }
 .stu-week-table table th, .stu-week-table table td { white-space: nowrap; }
 .stu-week-table table td:first-child { font-weight: 600; }
+/* 签到点名表：课程/日期/星期/上课时间四列一行排开，不跨行；学生列可换行 */
+.att-table th:nth-child(-n+4), .att-table td:nth-child(-n+4) { white-space: nowrap; }
 .empty { padding: 34px; text-align: center; color: var(--muted); background: #f8fafc; border-radius: 16px; }
 .empty.small { padding: 16px; font-size: 12px; }
 .ledger-row { padding: 3px 0; font-size: 14px; }

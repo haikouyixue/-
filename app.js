@@ -443,13 +443,21 @@ function weekdayPickText(weekdays) {
   const order = [1, 2, 3, 4, 5, 6, 0];
   return order.filter(d => weekdays.includes(d)).map(d => WEEKDAY_NAMES[d]).join('、');
 }
+// 短星期名：去掉「周」字，用于「每周六 / 每周一、三、五」这类文案，避免「每周周六」重复
+const WEEKDAY_SHORT = ['日', '一', '二', '三', '四', '五', '六'];
+function weekdayShortPickText(weekdays) {
+  if (!Array.isArray(weekdays) || !weekdays.length) return '';
+  const order = [1, 2, 3, 4, 5, 6, 0];
+  return order.filter(d => weekdays.includes(d)).map(d => WEEKDAY_SHORT[d]).join('、');
+}
+function shortDayName(full) { return full ? full.replace(/^周/, '') : ''; }
 function courseRuleText(course) {
   const range = `${course.startDate} 至 ${course.endDate || '—'}`;
   const skip = (course.excludeDates && course.excludeDates.length) ? `｜已跳过 ${course.excludeDates.length} 天` : '';
   // 新规则：每周勾选星期（weekdays 数组）
   if (course.repeatMode === 'weekly') {
-    const wd = weekdayPickText(course.weekdays);
-    return `每周${wd ? '（' + wd + '）' : ''}重复｜${range}${skip}`;
+    const wd = weekdayShortPickText(course.weekdays);
+    return `每周${wd}重复｜${range}${skip}`;
   }
   // 旧规则兼容显示（历史数据保留展示，编辑时转新规则）
   if (course.repeatMode === 'count') return `按次｜共 ${course.totalSessions || '—'} 次｜自 ${course.startDate}${skip}`;
@@ -910,8 +918,8 @@ function studentWeekPanel(dates, scopeTeacherId) {
     });
     Object.values(groups).forEach(g => {
       const first = g[0];
-      const repeat = g.length > 1 ? '每周' : '';
-      tableRows.push({ name, course: first.course, weekday: repeat + first.weekday, time: first.time });
+      const repeat = g.length > 1 ? '每周' + shortDayName(first.weekday) : first.weekday;
+      tableRows.push({ name, course: first.course, weekday: repeat, time: first.time });
     });
   });
   tableRows.sort((a, b) => a.name.localeCompare(b.name, 'zh') || a.weekday.localeCompare(b.weekday, 'zh') || a.time.localeCompare(b.time));
@@ -1013,8 +1021,8 @@ function classScheduleHtml(course, lessons) {
   const lines = [];
   if (template) {
     if (course.repeatMode === 'weekly') {
-      const wd = weekdayPickText(course.weekdays);
-      lines.push(`每周${wd ? '（' + wd + '）' : ''} ${template.time}`);
+      const wd = weekdayShortPickText(course.weekdays);
+      lines.push(`每周${wd} ${template.time}`);
     }
     else if (course.repeatMode === 'count') lines.push(`${weekdayLabel(template.date)}起每周 ${template.time}`);
     else lines.push(`${weekdayLabel(template.date)} ${template.time}`);
@@ -1084,10 +1092,10 @@ function myClasses() {
       const t = ruleBase.time;
       const seg = s => `<span class="rule-seg">${s}</span>`;
       if (c.repeatMode === 'weekly') {
-        const wd = weekdayPickText(c.weekdays);
-        return `${seg((c.startDate || ruleBase.date) + ' 至 ' + (c.endDate || '—'))}${seg('每周' + (wd ? '（' + wd + '）' : dow))}${seg(t)}`;
+        const wd = weekdayShortPickText(c.weekdays);
+        return `${seg((c.startDate || ruleBase.date) + ' 至 ' + (c.endDate || '—'))}${seg('每周' + (wd || shortDayName(dow)))}${seg(t)}`;
       }
-      if (c.repeatMode === 'count') return `${seg((c.startDate || ruleBase.date) + ' 起 每周' + dow)}${seg(t)}${seg('共 ' + (c.totalSessions || '—') + ' 次')}`;
+      if (c.repeatMode === 'count') return `${seg((c.startDate || ruleBase.date) + ' 起 每周' + shortDayName(dow))}${seg(t)}${seg('共 ' + (c.totalSessions || '—') + ' 次')}`;
       return `${seg(ruleBase.date)}${seg(dow)}${seg(t)}`;
     })();
 
@@ -1490,12 +1498,12 @@ function attendance() {
     </div>`;
   if (attendanceTab === 'pending') {
     // pending list
-    html += `<div class="section-head" style="margin-top:8px"><h3>待点名课程 ${pageTitle()}</h3><span class="stat-note" style="color:#e0564a">只显示当前视图范围内的签到课程</span></div><div class="table-wrap"><table><thead><tr><th>课程</th><th>日期</th><th>星期</th><th>上课时间</th><th>学生</th><th>操作</th></tr></thead><tbody>${pending.map(l => {
+    html += `<div class="section-head" style="margin-top:8px"><h3>待点名课程 ${pageTitle()}</h3><span class="stat-note" style="color:#e0564a">只显示当前视图范围内的签到课程</span></div><div class="table-wrap"><table class="att-table"><thead><tr><th>课程</th><th>日期</th><th>星期</th><th>上课时间</th><th>学生</th><th>操作</th></tr></thead><tbody>${pending.map(l => {
       return `<tr><td>${l.title}</td><td>${l.date}</td><td>${weekdayLabel(l.date)}</td><td>${l.time}</td><td>${lessonStudentIds(l).map(studentName).join('、') || '未分配'}</td><td><div class="mini-actions"><button class="small-btn success" onclick="openAttendance('${l.id}')">签到点名</button><button class="small-btn" onclick="openRescheduleLesson('${l.id}')">本节调课</button><button class="small-btn warn" onclick="skipLesson('${l.id}')">本节停课</button></div></td></tr>`;
     }).join('') || '<tr><td colspan="6">暂无待点名课程</td></tr>'}</tbody></table></div>`;
   } else {
     // completed list
-    html += `<div class="section-head" style="margin-top:8px"><h3>已点名课程（${done.length}）</h3></div><div class="table-wrap"><table><thead><tr><th>课程</th><th>日期</th><th>星期</th><th>上课时间</th><th>学生上课情况</th><th>操作</th></tr></thead><tbody>${done.map(l => {
+    html += `<div class="section-head" style="margin-top:8px"><h3>已点名课程（${done.length}）</h3></div><div class="table-wrap"><table class="att-table"><thead><tr><th>课程</th><th>日期</th><th>星期</th><th>上课时间</th><th>学生上课情况</th><th>操作</th></tr></thead><tbody>${done.map(l => {
       const rows = lessonStudentIds(l).map(sid => {
         const s = data.students.find(x => x.id === sid);
         const reason = l.attendance?.[sid] === 'leave' && l.leaveReason?.[sid] ? ` <span class="stat-note">（${l.leaveReason[sid]}）</span>` : '';
