@@ -124,6 +124,15 @@ function normalize(d) {
   // 规整：同一班级只要已有任意已排课次，就移除残留的未排课草稿，避免课表同时间出现「已同步 + 未同步」两张卡片
   const hasScheduled = new Set(d.lessons.filter(l => l.scheduled).map(l => l.courseId));
   d.lessons = d.lessons.filter(l => !(hasScheduled.has(l.courseId) && !l.scheduled));
+  // 标题回填：同一 courseId 的课次，标题统一回填为班级当前名称，避免历史/旧设备回灌把同班写成
+  // 「初三」「初三下册」等不同字面，导致业务键不一致、去重与排课拦截漏判、首页同格叠两块。
+  const courseNameById = {};
+  (d.courses || []).forEach(c => { if (c && c.id) courseNameById[c.id] = c.name; });
+  d.lessons.forEach(l => {
+    if (l && l.courseId && courseNameById[l.courseId] && !isProtectedLesson(l)) {
+      l.title = courseNameById[l.courseId];
+    }
+  });
   // 全局业务键去重：跨设备合并、重复保存、重复点排课都会产生 id 不同但同 老师+班级+日期+时段 的重复节。
   // 以 teacherId + 班级名(title) + date + time 为业务键，常规节只保留第一条（优先已发布/已点名的版本），
   // extra 插班、overridden 单节调课、completed 已完成节不参与去重，原样保留。
@@ -682,14 +691,24 @@ function setDedupGuard(on) {
   try { localStorage.setItem(DEDUP_SETTING_KEY, on ? 'on' : 'off'); } catch (e) {}
 }
 
-// 常规节的业务去重键：老师 + 班级名 + 日期 + 时段。
+// 班级名规范化：去空白、全角数字转半角，避免「初三 」「初三１」这类写法差异影响判重。
+function normClassName(s) {
+  return (s || '').replace(/\s+/g, '').replace(/[０-９]/g, ch => String.fromCharCode(ch.charCodeAt(0) - 0xfee0));
+}
+// 常规节的业务去重键：老师 + 规范化班级名 + 日期 + 时段。
 // 用班级名(title)而非 courseId，可兜住「同名班级被重复建档成多个 courseId」导致的同格叠块。
 function lessonDedupKey(l) {
-  return `${l.teacherId || ''}||${(l.title || '').trim()}||${l.date || ''}||${l.time || ''}`;
+  const name = normClassName(l.title || (l.courseId ? courseName(l.courseId) : ''));
+  return `${l.teacherId || ''}||${name}||${l.date || ''}||${l.time || ''}`;
 }
-// 按业务键查已有常规节（extra/overridden/completed 不视为重复占位），用于排课前拦截
-function findLessonByBizKey(teacherId, title, date, time, ignoreId) {
-  const k = `${teacherId || ''}||${(title || '').trim()}||${date || ''}||${time || ''}`;
+// 判断两条常规节是否同键：老师 + 规范化班级名 + 日期 + 时段 全部相同。
+function lessonsBizMatch(a, b) {
+  if (!a || !b) return false;
+  return lessonDedupKey(a) === lessonDedupKey(b);
+}
+// 按业务键查已有常规节（extra/overridden/completed 不视为重复占位），用于排课前拦截。
+function findLessonByBizKey(teacherId, title, date, time, ignoreId, courseId) {
+  const k = `${teacherId || ''}||${normClassName(title)}||${date || ''}||${time || ''}`;
   return (data.lessons || []).find(l => {
     if (!l || l.id === ignoreId) return false;
     if (isProtectedLesson(l)) return false;
@@ -706,48 +725,44 @@ function isProtectedLesson(l) {
 // - overridden 单节调课 / completed 已完成：顶替同键普通节，替换并占键，后面普通节不得叠上。
 function dedupeLessons(lessons) {
   const out = [];
-  const seen = new Map(); // 普通节业务键 -> out 下标
-  const protectedKeys = new Set(); // overridden/completed 占用的业务键，普通节不得叠上
+  const seen = []; // 已占位普通节（业务键匹配用 lessonsBizMatch 线性比对）
+  const protectedList = []; // overridden/completed 占用的业务节，普通节不得叠上
+  const score = x => (x.status === 'completed' ? 4 : x.published ? 2 : x.scheduled ? 1 : 0);
   (lessons || []).forEach(l => {
     if (!l || !l.id) { if (l) out.push(l); return; }
     // extra 插班：无条件原样追加，不占键、不替换任何已占位节
     if (l.kind === 'extra') { out.push(l); return; }
     // overridden 调课 / completed 已完成：顶替同键普通节并占键
     if (isProtectedLesson(l)) {
-      const k = lessonDedupKey(l);
-      protectedKeys.add(k);
-      const idx = seen.get(k);
-      if (idx !== undefined) { out[idx] = l; seen.delete(k); return; }
+      const idx = seen.findIndex(x => lessonsBizMatch(x, l));
+      if (idx !== -1) { out[idx] = l; seen[idx] = l; return; }
+      protectedList.push(l);
       out.push(l);
       return;
     }
-    const k = lessonDedupKey(l);
-    if (protectedKeys.has(k)) return; // 已有调课/已完成节占位，普通节丢弃
-    const idx = seen.get(k);
-    if (idx === undefined) {
-      seen.set(k, out.length);
+    if (protectedList.some(p => lessonsBizMatch(p, l))) return; // 已有调课/已完成节占位，普通节丢弃
+    const idx = seen.findIndex(x => lessonsBizMatch(x, l));
+    if (idx === -1) {
+      seen.push(l);
       out.push(l);
       return;
     }
-    // 两条都是普通节：按优先级（completed>published>scheduled）择优保留
-    const score = x => (x.status === 'completed' ? 4 : x.published ? 2 : x.scheduled ? 1 : 0);
-    if (score(l) > score(out[idx])) out[idx] = l;
+    // 两条都是普通节：按优先级（completed>published>scheduled）择优保留；
+    // 同分时优先保留教室名更规范（含「教室」字样、非裸数字）的版本，避免旧脏套裸房间号顶替规范套。
+    const roomScore = x => (x.room && /教室/.test(x.room) ? 1 : 0);
+    if (score(l) > score(out[idx]) || (score(l) === score(out[idx]) && roomScore(l) > roomScore(out[idx]))) { out[idx] = l; seen[idx] = l; }
   });
   return out;
 }
-// 去重兜底：同 班级(courseId)+日期+时段 已存在常规节时，跳过待推入的重复节，避免重复排课/重复保存整批叠加。
+// 去重兜底：同 班级(courseId)/同名 + 日期+时段 已存在常规节时，跳过待推入的重复节，避免重复排课/重复保存整批叠加。
 // 只对常规铺开节去重；extra 插班、overridden 调课、completed 已完成不参与。
 function dedupPushableLessons(existing, toPush) {
-  const seen = new Set(
-    existing.filter(l => !isProtectedLesson(l))
-      .map(l => lessonDedupKey(l))
-  );
+  const placed = (existing || []).filter(l => !isProtectedLesson(l));
   return toPush.filter(l => {
     // extra 插班、overridden 调课、completed 已完成不参与去重，原样放行
     if (isProtectedLesson(l)) return true;
-    const k = lessonDedupKey(l);
-    if (seen.has(k)) return false;
-    seen.add(k);
+    if (placed.some(x => lessonsBizMatch(x, l))) return false;
+    placed.push(l);
     return true;
   });
 }
@@ -3005,7 +3020,7 @@ window.saveScheduleLesson = function(courseId) {
     // 同名班级即使被重复建档成不同 courseId 也能拦住，避免同格叠块。
     if (getDedupGuard()) {
       const dupDates = allDates.filter(d => picked.includes(d))
-        .filter(d => findLessonByBizKey(course.teacherId, course.name, d, draft.time, draft.id));
+        .filter(d => findLessonByBizKey(course.teacherId, course.name, d, draft.time, draft.id, courseId));
       if (dupDates.length) {
         return toast(`防重复：${course.name} 在 ${dupDates.slice(0, 3).join('、')}${dupDates.length > 3 ? ' 等' : ''} 已有同时段课次，未重复排课。如需调整请在原课次上修改。`);
       }
@@ -3033,7 +3048,7 @@ window.saveScheduleLesson = function(courseId) {
   if (conflict) return toast(conflictToastMsg(conflict, course.teacherId, null, room));
   // 防重复：按业务键（老师+班级名+日期+时段）判重，兜住同名班级不同 courseId
   const already = getDedupGuard()
-    ? findLessonByBizKey(course.teacherId, course.name, date, time, null)
+    ? findLessonByBizKey(course.teacherId, course.name, date, time, null, courseId)
     : data.lessons.some(l => `${l.courseId}||${l.date}||${l.time}` === `${courseId}||${date}||${time}` && l.kind !== 'extra' && !l.overridden && l.status !== 'completed');
   if (already) return toast('该班级此日期此时段已有课次，未重复添加');
   data.lessons.push({ id: 'l' + Date.now(), courseId, teacherId: course.teacherId, title: course.name, date, time, room, status: 'scheduled', repeat: 'once', attendance: {}, published: false, scheduled: true });
