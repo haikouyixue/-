@@ -3319,6 +3319,8 @@ $('#gatePasscode')?.addEventListener('keydown', e => { if (e.key === 'Enter') su
 
 // 启动：纯云端模式，先连云端拉取最新（云端为唯一权威），再尝试恢复上次选择的老师；未选则停在登录层
 (function init() {
+  // 纯云端：启动即清除旧版残留的本地业务缓存，本机不留任何业务数据，避免旧副本回灌覆盖。
+  try { localStorage.removeItem(STORAGE_KEY); localStorage.removeItem(OFFLINE_QUEUE_KEY); } catch (e) {}
   initCloud();
   // 纯云端：不读本地业务快照，data 从空 seed 起步，等 pullCloud 用云端数据填充。
   // 此时不能用空 data 判断老师，先把 saved 老师 id 暂存，pullCloud 拿到云端后再核对并自动进入。
