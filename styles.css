@@ -382,8 +382,10 @@ button.primary.danger:hover { background: #a93226; }
   .nav {
     flex-direction: row; flex-wrap: nowrap; overflow-x: auto; gap: 6px;
     -webkit-overflow-scrolling: touch; padding-bottom: 2px;
+    scrollbar-width: none; -ms-overflow-style: none;
   }
-  .nav button { white-space: nowrap; padding: 8px 12px; font-size: 14px; }
+  .nav::-webkit-scrollbar { display: none; }
+  .nav button { white-space: nowrap; padding: 8px 12px; font-size: 14px; flex: 0 0 auto; }
   /* 顶栏按钮换行、可滚动 */
   .topbar { flex-direction: column; align-items: stretch; gap: 10px; }
   .topbar-actions { flex-wrap: wrap; }
@@ -392,10 +394,15 @@ button.primary.danger:hover { background: #a93226; }
   /* 卡片/统计单列 */
   .grid-4, .grid-3, .grid-2 { grid-template-columns: 1fr; }
   .stat-value { font-size: 26px; }
-  /* 周视图单列、月视图两列 */
+  /* 周视图单列、月视图保持7列紧凑（表头不错位） */
   .week-grid { grid-template-columns: 1fr; }
-  .month-grid { grid-template-columns: repeat(2, 1fr); }
-  .m-cell { min-height: 78px; }
+  .month-grid { grid-template-columns: repeat(7, 1fr); gap: 4px; }
+  .m-head { font-size: 11px; padding: 4px 0; }
+  .m-cell { min-height: 56px; padding: 4px; }
+  .m-cell .m-date { font-size: 11px; margin-bottom: 2px; }
+  .m-cell .m-lesson { font-size: 10px; padding: 2px 4px; margin-bottom: 2px; line-height: 1.3; }
+  .m-cell .m-lesson .ml-time { font-size: 10px; }
+  .m-cell .m-lesson .ml-name, .m-cell .m-lesson .ml-sub { display: none; }
   .year-grid { grid-template-columns: 1fr; }
   /* 表格横向滚动，不挤压 */
   .table-wrap { overflow-x: auto; -webkit-overflow-scrolling: touch; }
@@ -425,7 +432,6 @@ button.primary.danger:hover { background: #a93226; }
 }
 @media (max-width: 420px) {
   .topbar-actions .primary, .topbar-actions .ghost { flex: 1 1 45%; }
-  .month-grid { grid-template-columns: repeat(2, 1fr); }
 }
 
 /* 打开先选老师：全屏登录层 */
@@ -908,4 +914,58 @@ html { font-size: 16px; }
   .sbr-name { width: 110px; }
   .sbr-num { width: 120px; font-size: 12px; }
   .summary-main .stat-value { font-size: 30px; }
+}
+
+/* ===== 手机端（≤768px）集中优化：iPhone 13 / 390×844 及同类窄屏 ===== */
+@media (max-width: 768px) {
+  /* 安全区：刘海 / 灵动岛 / Home 条 */
+  .sidebar { padding-top: calc(12px + env(safe-area-inset-top)); }
+  .main { padding: 18px 14px calc(24px + env(safe-area-inset-bottom)); }
+  .login-screen { padding: calc(16px + env(safe-area-inset-top)) 12px calc(16px + env(safe-area-inset-bottom)); }
+  .modal-card { padding-bottom: calc(16px + env(safe-area-inset-bottom)); }
+
+  /* 顶栏：同步徽章在上，操作按钮两列等宽，触控充足 */
+  .topbar { gap: 8px; margin-bottom: 14px; }
+  .topbar-actions { display: flex; gap: 8px; }
+  .topbar-actions .primary, .topbar-actions .ghost { flex: 1 1 calc(50% - 4px); min-height: 46px; justify-content: center; }
+  .sync-badge { align-self: flex-start; }
+
+  /* 统计卡紧凑，减少大块留白 */
+  .stat-value { font-size: 24px; }
+  .card { padding: 16px; }
+
+  /* 周视图节次表：横向滚动，列略窄，课块文字不溢出 */
+  .period-grid { min-width: 680px; }
+  .pg-cell { min-height: 72px; padding: 4px; }
+  .pg-block .pb-name { font-size: 12px; }
+  .pg-block .pb-sub { font-size: 10px; white-space: normal; flex-wrap: wrap; }
+
+  /* 表格：整表横向滚动；中文姓名/课程不拆成单字竖排，保持一行 */
+  .table-wrap table { min-width: 620px; }
+  .table-wrap th, .table-wrap td { white-space: nowrap; overflow-wrap: normal; word-break: keep-all; }
+  .table-wrap td:first-child, .table-wrap th:first-child { white-space: nowrap; }
+  /* 台账/点名里的姓名行与学生列：禁止逐字竖排 */
+  .table-wrap .ledger-row, .table-wrap .ledger-students,
+  .table-wrap .att-students { white-space: nowrap; word-break: keep-all; }
+  .table-wrap .ledger-row strong { white-space: nowrap; }
+
+  /* 班级卡片操作按钮触控尺寸 */
+  .class-head-actions .row-del { min-height: 40px; }
+  .class-actions .small-btn, .class-actions .primary { min-height: 44px; }
+
+  /* 登录老师列表可滚动高度放宽，新增老师表单单列 */
+  .login-list { max-height: 46vh; }
+  .login-add-row { flex-direction: column; }
+  .login-add-row input { min-width: 0; }
+  .login-add-row .primary { width: 100%; min-height: 46px; }
+
+  /* 视图切换 / 翻页按钮触控尺寸 */
+  .view-tabs .small-btn, .topbar .small-btn, .card .small-btn { min-height: 42px; }
+}
+
+/* 超窄屏（≤360px）再收紧 */
+@media (max-width: 360px) {
+  .main { padding: 14px 10px calc(20px + env(safe-area-inset-bottom)); }
+  h1 { font-size: 22px; }
+  .m-cell { min-height: 48px; }
 }

@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
   <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate" />
   <meta http-equiv="Pragma" content="no-cache" />
   <meta http-equiv="Expires" content="0" />
@@ -29,7 +29,7 @@
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="default" />
-  <link rel="stylesheet" href="styles.css?v=78" />
+  <link rel="stylesheet" href="styles.css?v=79" />
 </head>
 <body>
   <div class="app-shell" id="appShell" style="display:none">
@@ -90,7 +90,6 @@
       </div>
       <!-- 以下内容需通过口令门后才显示 -->
       <div id="loginGateBody" style="display:none">
-        <p class="login-sub">选择后进入本人工作台；排课首页全员共享，我的班级/我的课表/签到/台账只显示你自己的内容。</p>
         <div id="loginTeacherList" class="login-list"></div>
         <div class="login-empty" id="loginEmpty" style="display:none">
           <p>还没有老师。请先录入第一位老师。</p>
@@ -141,6 +140,6 @@
   </div>
   <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/dist/umd/supabase.min.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js"></script>
-  <script src="app.js?v=78"></script>
+  <script src="app.js?v=79"></script>
 </body>
 </html>
