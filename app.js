@@ -2968,10 +2968,11 @@ function checkScheduleConflicts(teacherId, date, time, courseId, ignoreLessonId,
     if (ignoreGroupKey && l.groupKey === ignoreGroupKey) return; // 编辑整组时忽略本组旧节
     if (l.courseId && courseId && l.courseId === courseId) return; // 同班自身不算冲突
     if (!overlaps(l.time, time)) return;
+    // 四类冲突各自独立收集、不互斥：同一节可能同时撞老师+教室、学生+教室等，
+    // 每命中一类就追加一条，弹窗全部列出，避免教室等靠后的冲突被前面的短路吞掉。
     // ① 老师冲突：老师ID相同
     if (l.teacherId && l.teacherId === teacherId) {
       out.push({ type: 'teacher', lesson: l, sharedStudents: [] });
-      return;
     }
     // ③ 班级冲突：班级ID相同，或班级名先统一成现名/规范化后相同（兜住同名重复建档）
     const lCourse = data.courses.find(c => c.id === l.courseId);
@@ -2982,7 +2983,6 @@ function checkScheduleConflicts(teacherId, date, time, courseId, ignoreLessonId,
       (newCourseName && lCourseName && lCourseName === newCourseName);
     if (sameCourse) {
       out.push({ type: 'course', lesson: l, sharedStudents: [] });
-      return;
     }
     // ② 学生冲突：学生ID有交集（名单确定后才校验）
     if (checkStudents && picked.length) {
@@ -2990,7 +2990,6 @@ function checkScheduleConflicts(teacherId, date, time, courseId, ignoreLessonId,
       const shared = picked.filter(sid => lSids.includes(sid));
       if (shared.length) {
         out.push({ type: 'student', lesson: l, sharedStudents: shared });
-        return;
       }
     }
     // ④ 教室冲突：双方都填了教室且是同一间才算；教室不同则允许

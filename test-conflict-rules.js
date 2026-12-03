@@ -92,6 +92,19 @@ data.lessons.push({id:'L2',courseId:'cZ',teacherId:'t1',title:'草稿',date:'202
 // 兼容旧接口 findLessonConflict 返回命中节
 { const hit = findLessonConflict('t1','2026-12-12','10:10-12:10','cX',null,[],null,'教室2');
   check('R19 findLessonConflict 仍返回命中节', !!hit && hit.id==='L1'); }
+// 多类同时命中不互斥：同老师 + 同教室 同时撞同一节 → teacher 与 room 都要收集（教室不再被吞）
+{ const r = checkScheduleConflicts('t1','2026-12-12','10:10-12:10','cX',null,[],null,'教室1',true);
+  check('R20 老师+教室同节同时命中 teacher', r.some(c=>c.type==='teacher'));
+  check('R21 老师+教室同节同时命中 room（不被短路吞掉）', r.some(c=>c.type==='room')); }
+// 学生 + 同教室 同时撞同一节 → student 与 room 都要收集
+{ const r = checkScheduleConflicts('t2','2026-12-12','10:10-12:10','cB',null,['s1'],null,'教室1',true);
+  check('R22 学生+教室同节同时命中 student', r.some(c=>c.type==='student'));
+  check('R23 学生+教室同节同时命中 room（不被短路吞掉）', r.some(c=>c.type==='room')); }
+// 弹窗同时列出老师冲突与教室冲突两类文案
+{ const r = checkScheduleConflicts('t1','2026-12-12','10:10-12:10','cX',null,[],null,'教室1',true);
+  modalBody=''; blockOnConflict(r);
+  check('R24 弹窗含老师冲突文案', modalBody.includes('老师冲突'));
+  check('R25 弹窗含教室冲突文案', modalBody.includes('教室冲突')); }
 
 console.log('==== 结果: ' + pass + ' pass, ' + fail + ' fail ====');
 if (fails.length) { console.log('失败项:'); fails.forEach(f=>console.log('  ✗ '+f)); }
