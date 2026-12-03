@@ -1,0 +1,93 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <!-- 手机竖屏：禁止缩放、适配刘海/底部安全区 -->
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="theme-color" content="#e4e9f2" />
+  <title>海口易学 · 手机工作台</title>
+  <link rel="stylesheet" href="mobile.css" />
+  <!-- Supabase 实时库 + Excel 解析库（与桌面端同一套 CDN） -->
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/dist/umd/supabase.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js"></script>
+</head>
+<body>
+
+  <!-- ============ 登录层（口令门 + 老师列表 + 新增老师） ============ -->
+  <div class="login-screen" id="loginScreen">
+    <div class="login-card">
+      <div class="login-brand">海口易学 · 课时管理</div>
+      <h2 id="gateTitle">进入共享工作台</h2>
+      <p class="login-sub" id="gateSub">本台账为多人共享，请输入共享口令后进入。</p>
+
+      <!-- 口令门 -->
+      <div id="gatePanel">
+        <div class="field">
+          <input id="gatePasscode" type="password" placeholder="请输入共享口令" autocomplete="off" inputmode="numeric" />
+        </div>
+        <button class="primary btn-block" id="gateEnter">进入</button>
+      </div>
+
+      <!-- 口令通过后的老师选择 -->
+      <div id="loginGateBody" style="display:none">
+        <div id="loginTeacherList" class="login-list"></div>
+        <div class="login-empty" id="loginEmpty" style="display:none">
+          <p>还没有老师账号，请先在下方新增老师。</p>
+        </div>
+
+        <div class="login-add">
+          <div class="login-add-title">＋ 新增老师</div>
+          <div class="field"><input id="loginNewName" placeholder="老师姓名，如：林老师" /></div>
+          <div class="field"><input id="loginNewPasscode" placeholder="登录口令（选填，如 1234）" type="password" autocomplete="off" /></div>
+          <div class="field"><input id="loginNewPasscode2" placeholder="再次输入口令" type="password" autocomplete="off" /></div>
+          <button class="primary btn-block" id="loginAddTeacher">完成</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ============ 工作台外壳 ============ -->
+  <div class="app-shell" id="appShell" style="display:none">
+    <!-- 顶部固定栏：标题 + 同步角标 + 刷新/退出 -->
+    <header class="topbar">
+      <button class="topbar-back" id="backBtn" style="display:none" aria-label="返回">‹</button>
+      <h1 id="pageTitle">今日</h1>
+      <div class="topbar-right">
+        <span id="syncBadge" class="sync-badge" title="云端同步状态">云端未连接</span>
+        <button class="icon-btn" id="refreshCloud" title="刷新同步" aria-label="刷新同步">⟳</button>
+        <button class="icon-btn" id="switchTeacher" title="退出登录" aria-label="退出登录">⎋</button>
+      </div>
+    </header>
+
+    <!-- 内容区：整页纵向滚动，禁止内部嵌套滚动 -->
+    <main id="content" class="content"></main>
+
+    <!-- 底部固定 Tab：今日 / 班级 / 课表 / 点名 / 我的 -->
+    <nav class="tabbar" id="tabbar">
+      <button class="tab active" data-tab="dashboard"><span class="tab-ico">☀</span><span class="tab-txt">今日</span></button>
+      <button class="tab" data-tab="myClasses"><span class="tab-ico">▤</span><span class="tab-txt">班级</span></button>
+      <button class="tab" data-tab="mySchedule"><span class="tab-ico">▦</span><span class="tab-txt">课表</span></button>
+      <button class="tab" data-tab="attendance"><span class="tab-ico">✓</span><span class="tab-txt">点名</span></button>
+      <button class="tab" data-tab="mine"><span class="tab-ico">☰</span><span class="tab-txt">我的</span></button>
+    </nav>
+  </div>
+
+  <!-- 底部滑出 sheet（表单/详情/确认统一用） -->
+  <div class="sheet-mask" id="sheetMask" data-close></div>
+  <div class="sheet" id="sheet" aria-hidden="true">
+    <div class="sheet-grab"></div>
+    <div class="sheet-head">
+      <h2 id="sheetTitle">操作</h2>
+      <button class="icon-btn" id="sheetClose" aria-label="关闭">✕</button>
+    </div>
+    <div id="sheetBody" class="sheet-body"></div>
+  </div>
+
+  <!-- 居中浮层 toast -->
+  <div id="toast" class="toast" role="status"></div>
+
+  <script src="mobile.js"></script>
+  <script src="mobile-mod-classes.js"></script>
+  <script src="mobile-mod-home.js"></script>
+</body>
+</html>
