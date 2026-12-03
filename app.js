@@ -22,12 +22,10 @@ let cloudTimer = null;
 let lastCloudJson = ''; // 上次成功上云的快照，避免重复写
 let realtimeChannel = null; // Realtime 订阅句柄
 let lastRemoteJson = ''; // 上次收到的云端快照，避免自写自触发循环
-let pendingOfflineJson = ''; // 断网期间待补传的本机改动（内存 + 本地独立队列）
-try { pendingOfflineJson = localStorage.getItem(OFFLINE_QUEUE_KEY) || ''; } catch (e) { pendingOfflineJson = ''; }
-// 防倒灌：本会话启动时的本地快照。云端为空时，只有本机相对此快照发生了本次
-// 新建/改动（用户亲手操作）才允许上云；纯残留旧缓存（与快照一致）绝不回灌。
+let pendingOfflineJson = ''; // 纯云端模式保留占位，不再从本地读取断网队列
+// 纯云端：sessionBaselineJson 仅保留占位，不再读取本地快照
 let sessionBaselineJson = '';
-let dirtyThisSession = false; // 本会话是否有过用户改动（saveData 置真）
+let pendingRestoreTeacher = ''; // 启动时暂存的上次老师 id，云端拉到后核对自动进入
 // 已被本机删除的记录 id 黑名单：合并云端时跳过这些 id，避免本地删除后被云端同 id 旧记录并回。
 // 覆盖 teachers / courses / lessons / students 全部集合；持久化到本地，刷新后仍生效。
 let deletedIds = new Set(JSON.parse(localStorage.getItem(DELETED_KEY) || '[]'));
@@ -54,7 +52,6 @@ function initCloud() {
     sbReady = true;
     setSyncBadge('online', '已连接云端');
     subscribeRealtime();
-    flushPendingOffline(); // 联网/连上后补传断网遗留改动
   } catch (e) {
     console.error('[Supabase init]', e);
     sbReady = false;
@@ -97,16 +94,13 @@ function setSyncBadge(state, text) {
   el.textContent = text;
 }
 
-// 本地缓存读写（离线兜底 + 首屏快速渲染）
+// 纯云端模式：业务数据只存在云端，本机不持久化。
+// readLocal 永远返回空（旧缓存不参与渲染、不回灌）；writeLocal 不再写业务缓存。
 function readLocal() {
-  try {
-    const raw = localStorage.getItem(STORAGE_KEY);
-    if (raw) return JSON.parse(raw);
-  } catch (e) {}
   return null;
 }
 function writeLocal(data) {
-  try { localStorage.setItem(STORAGE_KEY, JSON.stringify(data)); } catch (e) {}
+  // 纯云端：不落本地业务缓存，避免旧设备残留数据与云端互相覆盖。
 }
 
 function seedData() {
@@ -160,15 +154,14 @@ function loadData() {
   return local;
 }
 
-// 保存：内存为权威，本地缓存仅断网兜底；防抖上云，云端不可达则暂存待补传，不阻断操作
+// 保存：纯云端模式，内存为权威，改动防抖直推云端；本机不存业务缓存。
+// 云端不可达时不暂存业务数据（避免旧设备离线副本日后回灌覆盖），仅提示联网后重存。
 function saveData(data) {
-  writeLocal(data);
-  dirtyThisSession = true; // 本会话用户产生了改动，云端空时允许把本次改动上云
+  dirtyThisSession = true; // 本会话用户产生了改动
   const json = JSON.stringify(data);
   if (json === lastCloudJson) return;
   if (!sbReady) {
-    pendingOfflineJson = json;
-    try { localStorage.setItem(OFFLINE_QUEUE_KEY, json); } catch (e) {}
+    setSyncBadge('offline', '未联网，改动暂存本机内存，联网后请点「刷新同步」');
     return;
   }
   setSyncBadge('syncing', '同步中…');
@@ -179,7 +172,8 @@ function saveData(data) {
 async function pushCloud(json) {
   if (!sbReady) return;
   try {
-    // 推之前先拉云端按记录合并，避免本机未先同步就整份覆盖掉其他老师的数据
+    // 推之前先拉云端：把其他老师刚改、本机内存里还没有的记录并入，避免整份覆盖他人改动。
+    // 本机本次会话刚编辑的记录（同 id）以本机为准；云端多出、本机没有的记录并入。
     let local = normalize(JSON.parse(json));
     const { data: row, error } = await sb.from(CLOUD_TABLE).select('data').eq('id', CLOUD_ROW_ID).maybeSingle();
     if (error) throw error;
@@ -191,23 +185,20 @@ async function pushCloud(json) {
         lessons: mergeByIdLocalWins(purgeDeleted(local.lessons), purgeDeleted(remote.lessons)),
         students: mergeByIdLocalWins(purgeDeleted(local.students), purgeDeleted(remote.students))
       });
-      // 合并结果若比待推数据多了云端记录，写回本地保持一致
-      writeLocal(local);
     }
     const payload = { id: CLOUD_ROW_ID, data: local, updated_at: new Date().toISOString() };
     const { error: upErr } = await sb.from(CLOUD_TABLE).upsert(payload);
     if (upErr) throw upErr;
     lastCloudJson = JSON.stringify(local);
     lastRemoteJson = lastCloudJson;
-    pendingOfflineJson = ''; // 补传成功，清掉暂存
-    try { localStorage.removeItem(OFFLINE_QUEUE_KEY); } catch (e) {}
+    pendingOfflineJson = '';
     setSyncBadge('online', '已同步云端');
+    return true;
   } catch (e) {
     console.error('[Supabase push]', e);
-    // 断网/不可达：暂存本次改动（内存 + 本地独立队列），联网后自动补传
-    pendingOfflineJson = json;
-    try { localStorage.setItem(OFFLINE_QUEUE_KEY, json); } catch (e) {}
-    setSyncBadge('offline', '已暂存，联网自动补传');
+    // 纯云端：不写本地业务缓存，联网后重新保存或点「刷新同步」
+    setSyncBadge('offline', '云端保存失败，请联网后重试');
+    return false;
   }
 }
 
@@ -246,53 +237,55 @@ function mergeByIdRemoteWins(localArr, remoteArr) {
   return Array.from(map.values());
 }
 
-// 打开时/实时推送时从云端拉取最新；按记录合并进内存，以云端为准。
+// 打开时/实时推送时从云端拉取最新；纯云端模式：以云端为唯一权威，本机旧缓存不参与。
 // silent=true 用于 Realtime 后台合并：不改动徽标、不在未登录时强切界面。
 async function pullCloud(silent) {
-  if (!sbReady) return;
+  if (!sbReady) {
+    if (!silent) setSyncBadge('offline', '云端未连接，请联网后打开');
+    return;
+  }
   try {
     const { data: row, error } = await sb.from(CLOUD_TABLE).select('data,updated_at').eq('id', CLOUD_ROW_ID).maybeSingle();
     if (error) throw error;
-    // 合并基准：当前内存 data（权威），读本地缓存仅作断网兜底补充
-    const local = normalize(data || readLocal() || seedData());
-    const localCount = (local.teachers.length + local.lessons.length + local.students.length);
     const remote = row && row.data ? normalize(row.data) : null;
     const remoteCount = remote ? (remote.teachers.length + remote.lessons.length + remote.students.length) : 0;
-    // 云端整份为空（无记录或全空）：
-    // 防倒灌——只有本设备本次会话由用户亲手新建/改动过（dirtyThisSession）才把数据
-    // 推上云；打开页面仅读到的残留旧缓存（本次无改动）绝不回灌，且以云端(空)为准
-    // 覆盖本机残留，避免旧设备一打开就把已清空的云端污染、也避免旧卡片误导。
+    // 云端整份为空：以云端(空)为准，不回灌本机残留，停在干净登录层
     if (!remote || remoteCount === 0) {
-      if (localCount > 0 && dirtyThisSession) {
-        pushCloud(JSON.stringify(local));
-      } else if (localCount > 0) {
-        // 本机是未改动的残留旧缓存：以云端空为准，清空本机并回到空白登录层
-        const fresh = seedData();
-        data = fresh;
-        writeLocal(fresh);
-        lastCloudJson = JSON.stringify(fresh);
-        if (!silent) {
-          loggedIn = false; currentTeacherId = ''; saveLogin();
-          renderLogin();
-        }
+      const fresh = seedData();
+      data = fresh;
+      lastCloudJson = JSON.stringify(fresh);
+      if (!silent) {
+        loggedIn = false; currentTeacherId = ''; saveLogin();
+        renderLogin();
       }
       return;
     }
     lastRemoteJson = JSON.stringify(remote);
-    // 按记录合并：以云端最新为准，同 id 云端覆盖本机旧副本；
-    // 本机多出、云端没有的记录并入；已被本机删除的 id 一律跳过，不回灌
+    // 以云端最新为准：同 id 云端覆盖本机旧副本；本机多出、云端没有的记录并入；
+    // 已被本机删除的 id 一律跳过，不回灌。本机内存为本次会话编辑源，不读本地旧缓存。
     const merged = normalize({
-      teachers: mergeByIdRemoteWins(purgeDeleted(local.teachers), purgeDeleted(remote.teachers)),
-      courses: mergeByIdRemoteWins(purgeDeleted(local.courses), purgeDeleted(remote.courses)),
-      lessons: mergeByIdRemoteWins(purgeDeleted(local.lessons), purgeDeleted(remote.lessons)),
-      students: mergeByIdRemoteWins(purgeDeleted(local.students), purgeDeleted(remote.students))
+      teachers: mergeByIdRemoteWins(purgeDeleted(data.teachers || []), purgeDeleted(remote.teachers)),
+      courses: mergeByIdRemoteWins(purgeDeleted(data.courses || []), purgeDeleted(remote.courses)),
+      lessons: mergeByIdRemoteWins(purgeDeleted(data.lessons || []), purgeDeleted(remote.lessons)),
+      students: mergeByIdRemoteWins(purgeDeleted(data.students || []), purgeDeleted(remote.students))
     });
     const mergedJson = JSON.stringify(merged);
-    if (mergedJson === JSON.stringify(local)) return;
     data = merged;
-    writeLocal(data);
     lastCloudJson = mergedJson;
     if (!silent) setSyncBadge('online', '已同步云端');
+    // 启动自动恢复：云端拉到后，若有待恢复的老师且仍存在、口令门已过，则直接进入其工作台
+    if (!loggedIn && pendingRestoreTeacher && gatePassed()) {
+      const rt = data.teachers.find(t => t.id === pendingRestoreTeacher);
+      if (rt) {
+        currentTeacherId = rt.id;
+        loggedIn = true;
+        saveLogin();
+        pendingRestoreTeacher = '';
+        enterApp();
+        return;
+      }
+      pendingRestoreTeacher = ''; // 老师已不存在，停在登录层
+    }
     // 若当前登录老师在合并后数据里仍存在则保持，否则回到登录层
     const still = data.teachers.find(t => t.id === currentTeacherId);
     if (loggedIn && still) { render(); }
@@ -300,7 +293,7 @@ async function pullCloud(silent) {
     else if (!silent) { renderLogin(); }
   } catch (e) {
     console.error('[Supabase pull]', e);
-    if (!silent) setSyncBadge('offline', '云端读取失败（已用本机数据）');
+    if (!silent) setSyncBadge('offline', '云端读取失败，请联网后打开');
   }
 }
 
@@ -2505,29 +2498,72 @@ function enterLogin() {
   $('#loginScreen').style.display = 'flex';
   renderLogin();
 }
-// 退出登录：先把本机改动推云保存成功（或确认云端不可达）再退出，避免未同步改动丢失
+// 退出登录：弹窗提示先保存到云端，确认保存成功才退出。
+// 纯云端模式下本机不存数据，不保存就退出会丢失本次会话改动。
+let logoutBusy = false;
 async function logout() {
-  const btn = $('#switchTeacher');
-  if (btn) btn.disabled = true;
+  if (logoutBusy) return;
+  const t = data.teachers.find(x => x.id === currentTeacherId);
+  const name = t ? t.name : '';
+  openModal('退出登录 · 保存到云端', `
+    <div class="field" style="line-height:1.9">
+      <strong>${name ? name + '，' : ''}退出前请先把本次改动保存到云端。</strong><br>
+      <span style="color:var(--muted);font-size:13px">本机不保存数据，未保存的改动退出后将丢失。点「保存并退出」会先同步到云端，成功后回到登录页。</span>
+    </div>
+    <div class="mini-actions">
+      <button class="primary" id="logoutConfirmBtn" onclick="confirmLogoutSave()">保存并退出</button>
+      <button class="ghost" data-close>取消</button>
+    </div>`);
+}
+window.logout = logout;
+
+// 点「保存并退出」：先推云，成功后退出；失败则提示，可选择强制退出（改动丢失）。
+window.confirmLogoutSave = async function() {
+  if (logoutBusy) return;
+  logoutBusy = true;
+  const btn = $('#logoutConfirmBtn');
+  if (btn) { btn.disabled = true; btn.textContent = '正在保存…'; }
   try {
-    // 先清掉防抖定时器并立即同步一次，确保最新改动进入上云队列
     clearTimeout(cloudTimer);
-    if (sbReady && typeof data === 'object' && data) {
-      setSyncBadge('syncing', '正在保存…');
-      await pushCloud(JSON.stringify(data));
+    if (!sbReady) {
+      // 断网：保存失败，给选择
+      if (btn) { btn.disabled = false; btn.textContent = '保存并退出'; }
+      const force = confirm('当前未联网，云端保存失败。\n\n本次会话的改动尚未保存，强行退出将会丢失。是否仍要退出？');
+      logoutBusy = false;
+      if (!force) return;
+      doLogout();
+      return;
     }
+    setSyncBadge('syncing', '正在保存…');
+    const ok = await pushCloud(JSON.stringify(data));
+    // pushCloud 无异常即保存成功（本次无改动时云端本就一致，也算已保存）；返回 false 才是真失败
+    if (!ok) {
+      if (btn) { btn.disabled = false; btn.textContent = '保存并退出'; }
+      const force = confirm('云端保存失败，本次改动可能未保存。\n\n是否仍要退出？');
+      logoutBusy = false;
+      if (force) doLogout();
+      return;
+    }
+    logoutBusy = false;
+    doLogout();
   } catch (e) {
     console.error('[logout push]', e);
-    toast('云端保存失败，已保留本机数据');
-  } finally {
-    if (btn) btn.disabled = false;
-    loggedIn = false;
-    currentTeacherId = '';
-    saveLogin();
-    $('#appShell').style.display = 'none';
-    $('#loginScreen').style.display = 'flex';
-    renderLogin();
+    logoutBusy = false;
+    if (btn) { btn.disabled = false; btn.textContent = '保存并退出'; }
+    const force = confirm('云端保存失败（' + (e?.message || '网络错误') + '）。\n\n本次改动可能未保存，是否仍要退出？');
+    if (force) doLogout();
   }
+};
+
+function doLogout() {
+  closeModal();
+  loggedIn = false;
+  currentTeacherId = '';
+  saveLogin();
+  $('#appShell').style.display = 'none';
+  $('#loginScreen').style.display = 'flex';
+  renderLogin();
+  toast('已退出');
 }
 $('#switchTeacher')?.addEventListener('click', logout);
 $('#loginAddTeacher')?.addEventListener('click', () => {
@@ -3281,31 +3317,21 @@ $('#refreshCloud')?.addEventListener('click', async () => {
 $('#gateEnter')?.addEventListener('click', submitGate);
 $('#gatePasscode')?.addEventListener('keydown', e => { if (e.key === 'Enter') submitGate(); });
 
-// 启动：先连云端拉取最新，再尝试恢复上次选择的老师；未选则停在登录层
+// 启动：纯云端模式，先连云端拉取最新（云端为唯一权威），再尝试恢复上次选择的老师；未选则停在登录层
 (function init() {
   initCloud();
-  // 记录本会话启动时的本地快照，供云端为空时区分「本次改动」与「残留旧缓存」
-  sessionBaselineJson = (function () { try { return localStorage.getItem(STORAGE_KEY) || ''; } catch (e) { return ''; } })();
+  // 纯云端：不读本地业务快照，data 从空 seed 起步，等 pullCloud 用云端数据填充。
+  // 此时不能用空 data 判断老师，先把 saved 老师 id 暂存，pullCloud 拿到云端后再核对并自动进入。
   let saved = '';
   try { saved = localStorage.getItem(LOGIN_KEY) || ''; } catch (e) {}
-  const t = data.teachers.find(x => x.id === saved);
-  if (t) {
-    currentTeacherId = t.id;
-    loggedIn = true;
-    enterApp();
-  } else {
-    currentTeacherId = data.teachers[0]?.id || '';
-    renderLogin();
-  }
+  pendingRestoreTeacher = saved || '';
+  currentTeacherId = '';
+  loggedIn = false;
+  renderLogin();
   // 云端拉取完成后，若云端更新则自动刷新界面
   pullCloud();
-  // 联网后自动补传断网期间暂存的改动
-  if (typeof window !== 'undefined' && window.addEventListener) {
-    window.addEventListener('online', () => { flushPendingOffline(); });
-  }
-  // 启动时若有上次断网遗留的暂存，联网后补传
-  if (pendingOfflineJson) flushPendingOffline();
-  // 注册 Service Worker，支持添加到主屏幕后 standalone 离线打开外壳
+  // 纯云端：不暂存断网改动，无需离线补传；联网后由用户重新保存或点「刷新同步」
+  // 注册 Service Worker，支持添加到主屏幕后 standalone 打开外壳（仅外壳，业务数据仍需联网）
   if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator && location.protocol.startsWith('http')) {
     navigator.serviceWorker.register('sw.js').catch(() => {});
   }
