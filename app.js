@@ -767,19 +767,49 @@ function dedupPushableLessons(existing, toPush) {
   });
 }
 function toast(msg) {
+  releaseSaveBtn(); // 校验失败/未保存：恢复保存按钮，不清空已填表单
   const el = $('#toast');
   el.textContent = msg;
   el.classList.add('show');
   clearTimeout(el._timer);
   el._timer = setTimeout(() => el.classList.remove('show'), 2200);
 }
+// 保存按钮防重复提交：点击立即禁用并显示「校验中…」；
+// 校验失败（toast 报错 / 冲突返回）后调用 releaseSaveBtn 恢复，且不清空已填表单。
+let _saveBtnEl = null;
+function setSaveBusy(btn, busy, busyText = '校验中…', idleText = '') {
+  if (!btn) return;
+  if (busy) {
+    _saveBtnEl = btn;
+    btn.disabled = true;
+    btn.dataset.idleText = idleText || btn.textContent;
+    btn.textContent = busyText;
+    btn.classList.add('busy');
+  } else {
+    btn.disabled = false;
+    btn.textContent = btn.dataset.idleText || idleText || btn.textContent;
+    btn.classList.remove('busy');
+    _saveBtnEl = null;
+  }
+}
+function releaseSaveBtn() {
+  if (_saveBtnEl) setSaveBusy(_saveBtnEl, false);
+}
+// 从事件里取被点的保存按钮
+function eventSaveBtn(ev) { return ev && ev.currentTarget ? ev.currentTarget : null; }
 function openModal(title, body) {
   $('#modalTitle').textContent = title;
   $('#modalBody').innerHTML = body;
   modal.classList.add('show');
   modal.setAttribute('aria-hidden', 'false');
+  // 保存按钮防重复：点击即禁用并显示「校验中…」；校验失败由 toast()/冲突拦截自动恢复，成功由 closeModal 清理。
+  modal.querySelectorAll('button.primary').forEach(btn => {
+    if (btn.dataset.saveBound) return;
+    btn.dataset.saveBound = '1';
+    btn.addEventListener('click', () => setSaveBusy(btn, true));
+  });
 }
-function closeModal() { modal.classList.remove('show'); modal.setAttribute('aria-hidden', 'true'); }
+function closeModal() { modal.classList.remove('show'); modal.setAttribute('aria-hidden', 'true'); releaseSaveBtn(); }
 $('#modal').addEventListener('click', (e) => { if (e.target.dataset.close !== undefined) closeModal(); });
 
 // 新建学生小弹窗：独立于主 modal，确认后才把学生加入对应表单的勾选列表并自动勾选
@@ -1033,8 +1063,11 @@ function periodBlock(l, showSync) {
   const syncRow = showSync ? `<div class="pb-sync-row"><span class="pb-sync">${syncBtn}</span></div>` : '';
   const subLine = `${syncRow}<div class="pb-sub" style="color:${subColor}">${subBits.join('<span class="pb-sep">｜</span>')}</div>`;
   const tinted = showSync && mine;
-  return `<div class="pg-block tinted ${tinted ? 'tint' : (mine ? 'mine' : 'other')}" style="background:${bg}">
-    <div class="pb-name" style="color:${nameColor}">${name}</div>
+  // 已点名完成（completed）：保留在原排课位置，灰色 + 斜划线表达"已上"，不从排课去掉
+  const done = l.status === 'completed';
+  if (done) { bg = '#eef0f3'; nameColor = '#9aa3af'; subColor = '#9aa3af'; }
+  return `<div class="pg-block tinted ${done ? 'done' : (tinted ? 'tint' : (mine ? 'mine' : 'other'))}" style="background:${bg}">
+    <div class="pb-name ${done ? 'done-line' : ''}" style="color:${nameColor}">${name}${done ? ' · 已上' : ''}</div>
     ${subLine}
   </div>`;
 }
@@ -1102,6 +1135,14 @@ function monthLessonBlock(l, showTeacher) {
   const sub = showTeacher
     ? `${teacherName(l.teacherId)}${l.room ? '｜' + l.room : ''}`
     : (l.room || '');
+  // 已点名完成（completed）：保留在原日期格，灰色 + 划线表达"已上"，不删除
+  if (l.status === 'completed') {
+    return `<div class="m-lesson done">
+      <div class="ml-time">${l.time}</div>
+      <div class="ml-name done-line">${lessonDisplayName(l)} · 已上</div>
+      ${sub ? `<div class="ml-sub">${sub}</div>` : ''}
+    </div>`;
+  }
   return `<div class="m-lesson">
     <div class="ml-time">${l.time}</div>
     <div class="ml-name">${lessonDisplayName(l)}</div>
@@ -1135,6 +1176,7 @@ function yearRow(l, showTeacher) {
   const dow = weekdayLabel(l.date);
   const teacher = showTeacher ? ` <span class="stat-note">${teacherName(l.teacherId)}</span>` : '';
   if (l.skipped) return `<div class="year-row cancelled"><span class="yr-when">${mmdd} ${dow}</span><span class="yr-time">${l.time}</span><span class="yr-name">已取消 · ${lessonDisplayName(l)}</span>${teacher}</div>`;
+  if (l.status === 'completed') return `<div class="year-row done"><span class="yr-when">${mmdd} ${dow}</span><span class="yr-time">${l.time}</span><span class="yr-name done-line">${lessonDisplayName(l)} · 已上</span>${teacher}</div>`;
   return `<div class="year-row"><span class="yr-when">${mmdd} ${dow}</span><span class="yr-time">${l.time}</span><span class="yr-name">${lessonDisplayName(l)}</span>${teacher}</div>`;
 }
 function renderPageYearView(lessons) {
@@ -1273,7 +1315,10 @@ window.archiveTeacher = function(id) {
   saveData(data); closeModal(); render(); toast('老师档案已移除（历史记录保留）');
 };
 function studentDirectory() {
-  const active = data.students.filter(s => !s.archived);
+  const all = data.students.filter(s => !s.archived);
+  // 同名兜底去重：历史上若已重复建档出多条同名，目录只显示第一条，避免列表出现同名两行
+  const seen = new Set();
+  const active = all.filter(s => { const k = (s.name || '').trim(); if (seen.has(k)) return false; seen.add(k); return true; });
   content.innerHTML = `<div class="card"><div class="section-head"><h2>在读学生</h2><div class="mini-actions"><button class="primary" onclick="openAddStudent()">新增学生</button><button class="small-btn" onclick="openDetail(null)">返回概览</button></div></div><div class="table-wrap"><table><thead><tr><th style="width:48px">序号</th><th>学生</th><th>家长称呼</th><th>联系电话</th><th>备注（学生特点 / 学习情况）</th><th>操作</th></tr></thead><tbody>${active.map((s, si) => `<tr><td class="seq">${si + 1}</td><td><strong>${s.name}</strong></td><td>${s.parent || '—'}</td><td>${s.phone || '—'}</td><td><input class="remark-input" value="${s.remark || ''}" placeholder="如：基础薄弱、需多练计算" onchange="setStudentRemark('${s.id}',this.value)" /></td><td><div class="mini-actions"><button class="small-btn" onclick="editStudent('${s.id}')">编辑</button><button class="small-btn danger" onclick="archiveStudent('${s.id}')">删除</button></div></td></tr>`).join('') || '<tr><td colspan="6" class="empty small">暂无在读学生</td></tr>'}</tbody></table></div></div>`;
 }
 // 软删除学生：仅隐藏档案，不删除其历史签到/上课记录
@@ -1545,7 +1590,9 @@ function myClasses() {
     const delClassBtn = `<button class="row-del danger head-del" title="删除整个班级（含全部课次，保留学生档案）" onclick="event.stopPropagation();deleteClass('${c.id}')">删除</button>`;
     const delExtraBtn = (lid) => `<button class="row-del" title="删除这一节加课" onclick="event.stopPropagation();deleteLessonRow('${lid}')">删除</button>`;
     // 班级级按钮组（挂在头部操作区右侧）：编辑、加课、排课/取消排课、同步/撤回、删除
-    const classBtnGroup = `${editBtn}${extraBtn}${scheduleBtn}${syncBtn}${delClassBtn}`;
+    // 已上完班级：课次已全部完成，不再允许编辑/加课/排课/同步，只保留删除整个班级
+    const isFinishedCard = finished.some(f => f.id === c.id);
+    const classBtnGroup = isFinishedCard ? `${delClassBtn}` : `${editBtn}${extraBtn}${scheduleBtn}${syncBtn}${delClassBtn}`;
 
     // 单节状态标签：已排 / 已调整 / 已取消 / 已完成（仅单次班逐节显示时用）
     const statusTag = (l) => {
@@ -2300,6 +2347,9 @@ window.openAddStudent = function() {
 window.addStudent = function() {
   const name = $('#f-name').value.trim();
   if (!name) return toast('请填写学生姓名');
+  // 同名拦截：已存在未归档同名学生则直接复用，避免重复建档导致学生列表出现同名两条
+  const dup = data.students.find(s => !s.archived && s.name === name);
+  if (dup) return toast(`已存在同名学生「${name}」，请直接在该学生上编辑，不要重复新建`);
   data.students.push(createStudent(name, { parent: $('#f-parent').value.trim(), phone: $('#f-phone').value.trim(), remark: $('#f-remark').value.trim() }));
   saveData(data); closeModal(); render(); toast('学生已新增');
 };
@@ -3017,41 +3067,109 @@ function conflictToastMsg(hit, teacherId) {
   }
   return `学生冲突：${hit.date} ${weekdayLabel(hit.date)} ${hit.time}，有学生已选「${hitName}」，请调整时间。`;
 }
-// 保存前拦截弹窗：列出全部逐条冲突，只拦截、不可强制保存；用户点「返回修改」关闭弹窗回到表单。
-window.showScheduleConflictModal = function(conflicts, onCancel) {
-  const rows = conflicts.map(c => {
-    const l = c.lesson;
-    const cCourse = data.courses.find(x => x.id === l.courseId);
-    const cName = cCourse?.name || lessonDisplayName(l);
-    const roomNote = l.room ? `｜教室 ${l.room}` : '';
-    let head = '', body = '';
-    if (c.type === 'teacher') {
-      head = '老师冲突';
-      body = `${l.date} ${weekdayLabel(l.date)} ${l.time}${roomNote}，${teacherName(l.teacherId)} 已排「${cName}」；同一时段同一老师不能再排另一节课。`;
-    } else if (c.type === 'course') {
-      head = '班级冲突';
-      body = `${l.date} ${weekdayLabel(l.date)} ${l.time}${roomNote}，「${cName}」同一班级同一时段已排课，请勿重复排课。`;
-    } else if (c.type === 'student') {
-      const names = c.sharedStudents.map(sid => data.students.find(s => s.id === sid)?.name || sid).join('、');
-      head = '学生冲突';
-      body = `${l.date} ${weekdayLabel(l.date)} ${l.time}${roomNote}，学生（${names}）已选「${cName}」；同一时段学生不能同时上两节课。`;
-    } else {
-      head = '教室冲突';
-      body = `${l.date} ${weekdayLabel(l.date)} ${l.time}，教室 ${l.room} 已排「${cName}」；同一时段同一教室不能重复占用。`;
-    }
-    return `<div class="conflict-row"><span class="badge ${c.type === 'teacher' ? 'blue' : c.type === 'student' ? 'orange' : c.type === 'course' ? 'green' : 'blue'}">${head}</span><div class="conflict-detail">${body}</div></div>`;
-  }).join('');
-  openModal('排课冲突，未保存', `
-    <div class="field" style="color:#c0392b;font-weight:600;margin-bottom:10px">检测到以下冲突，请调整时间、教室或学生名单后再保存：</div>
-    <div class="conflict-list">${rows}</div>
-    <div class="mini-actions" style="margin-top:16px;justify-content:flex-end">
-      <button class="primary" data-close>返回修改</button>
-    </div>`);
+// 冲突卡片结构化信息：类型、已有班级现名、老师、日期时段、冲突学生/教室
+function conflictCardInfo(c) {
+  const l = c.lesson;
+  const cCourse = data.courses.find(x => x.id === l.courseId);
+  const cName = cCourse?.name || lessonDisplayName(l);
+  const weekday = weekdayLabel(l.date);
+  const when = `${l.date} ${weekday} ${l.time}`;
+  let type = '', detail = '', extra = '';
+  if (c.type === 'teacher') {
+    type = '老师冲突';
+    detail = `${teacherName(l.teacherId)} 同一时段已有课`;
+    extra = `教室：${l.room || '未填'}`;
+  } else if (c.type === 'course') {
+    type = '班级冲突';
+    detail = `「${cName}」同一班级同一时段已排课`;
+    extra = `教室：${l.room || '未填'}`;
+  } else if (c.type === 'student') {
+    const names = (c.sharedStudents || []).map(sid => data.students.find(s => s.id === sid)?.name || sid).join('、');
+    type = '学生冲突';
+    detail = `学生（${names}）已选「${cName}」`;
+    extra = `教室：${l.room || '未填'}`;
+  } else {
+    type = '教室冲突';
+    detail = `教室 ${l.room} 已排「${cName}」`;
+    extra = `老师：${teacherName(l.teacherId)}`;
+  }
+  return { type, cName, teacher: teacherName(l.teacherId), when, detail, extra };
 }
+function conflictBadgeClass(type) {
+  return type === 'teacher' ? 'blue' : type === 'student' ? 'orange' : type === 'course' ? 'green' : 'blue';
+}
+function conflictCardHtml(c) {
+  const info = conflictCardInfo(c);
+  return `<div class="conflict-row" data-searchable="${(info.type + ' ' + info.cName + ' ' + info.teacher + ' ' + info.when + ' ' + info.extra + ' ' + info.detail).toLowerCase()}">
+    <span class="badge ${conflictBadgeClass(c.type)}">${info.type}</span>
+    <div class="conflict-detail">
+      <div class="cd-line"><strong>已有班级：</strong>${info.cName}</div>
+      <div class="cd-line"><strong>老师：</strong>${info.teacher}</div>
+      <div class="cd-line"><strong>时间：</strong>${info.when}</div>
+      <div class="cd-line"><strong>冲突：</strong>${info.detail}</div>
+      <div class="cd-line cd-extra">${info.extra}</div>
+    </div>
+  </div>`;
+}
+// 手机端判定（与 CSS 断点一致：≤767px 走抽屉）
+function isMobileWidth() { return window.matchMedia && window.matchMedia('(max-width: 767px)').matches; }
+
+// 保存前拦截：手机端底部抽屉/全屏冲突列表，桌面端主弹窗。
+// onCancel：点「返回修改」回到表单（不清空已填内容）。
+// onForce：点「确认强制保存」时回调（仅在调用方提供时显示该按钮）。
+window.showScheduleConflictModal = function(conflicts, onCancel, onForce) {
+  if (!conflicts || !conflicts.length) return;
+  const rows = conflicts.map(conflictCardHtml).join('');
+  // 桌面端：保留原主弹窗
+  if (!isMobileWidth()) {
+    const oldRows = conflicts.map(c => {
+      const info = conflictCardInfo(c);
+      return `<div class="conflict-row"><span class="badge ${conflictBadgeClass(c.type)}">${info.type}</span><div class="conflict-detail">${info.detail}｜${info.cName}｜${info.teacher}｜${info.when}${info.extra ? '｜' + info.extra : ''}</div></div>`;
+    }).join('');
+    openModal('排课冲突，未保存', `
+      <div class="field" style="color:#c0392b;font-weight:600;margin-bottom:10px">检测到 ${conflicts.length} 条冲突，请调整时间、教室或学生名单后再保存：</div>
+      <div class="conflict-list">${oldRows}</div>
+      <div class="mini-actions" style="margin-top:16px;justify-content:flex-end">
+        ${onForce ? `<button class="primary danger" id="cfForceBtn">确认强制保存</button>` : ''}
+        <button class="primary" data-close>返回修改</button>
+      </div>`);
+    if (onForce) {
+      const fb = document.getElementById('cfForceBtn');
+      fb?.addEventListener('click', () => { closeModal(); onForce(); });
+    }
+    return;
+  }
+  // 手机端：底部抽屉
+  const sheet = document.getElementById('conflictSheet');
+  document.getElementById('conflictSheetTitle').textContent = `发现 ${conflicts.length} 条冲突`;
+  document.getElementById('conflictSummary').innerHTML = `<span style="color:#c0392b;font-weight:600">检测到 ${conflicts.length} 条冲突，请调整时间、教室或学生名单后再保存。</span>`;
+  document.getElementById('conflictList').innerHTML = rows;
+  const foot = document.getElementById('conflictFoot');
+  foot.innerHTML = `
+    <button class="ghost" data-conflict-close style="flex:1;min-height:48px">返回修改</button>
+    ${onForce ? `<button class="primary danger" id="cfForceBtn" style="flex:1;min-height:48px">确认强制保存</button>` : ''}`;
+  const search = document.getElementById('conflictSearch');
+  search.value = '';
+  sheet.classList.add('show');
+  sheet.setAttribute('aria-hidden', 'false');
+  const filter = () => {
+    const kw = search.value.trim().toLowerCase();
+    document.querySelectorAll('#conflictList .conflict-row').forEach(r => {
+      r.style.display = (!kw || r.dataset.searchable.includes(kw)) ? '' : 'none';
+    });
+  };
+  search.oninput = filter;
+  const close = () => { sheet.classList.remove('show'); sheet.setAttribute('aria-hidden', 'true'); if (onCancel) onCancel(); };
+  foot.querySelector('[data-conflict-close]').onclick = close;
+  const fb = document.getElementById('cfForceBtn');
+  if (fb) fb.onclick = () => { sheet.classList.remove('show'); sheet.setAttribute('aria-hidden', 'true'); if (onForce) onForce(); };
+};
 // 便捷入口：有冲突则弹窗拦截并返回 true，无冲突返回 false。
-function blockOnConflict(conflicts) {
+// 返回 true 表示已拦截（调用方应 return，不保存）。
+function blockOnConflict(conflicts, onCancel, onForce) {
   if (!conflicts || !conflicts.length) return false;
-  showScheduleConflictModal(conflicts);
+  releaseSaveBtn(); // 冲突拦截：恢复保存按钮，回到表单可修改后重存，已填内容保留
+  showScheduleConflictModal(conflicts, onCancel, onForce);
   return true;
 }
 
@@ -3408,6 +3526,37 @@ $('#refreshCloud')?.addEventListener('click', async () => {
   await pullCloud();
   toast('已刷新到云端最新');
 });
+
+// ===== 手机端「更多操作」弹出菜单：把刷新同步/重置数据/退出登录收进 ⋮ 菜单，省出每页占位 =====
+const moreMenu = document.getElementById('moreMenu');
+const moreMenuBtn = document.getElementById('moreMenuBtn');
+function openMoreMenu() {
+  if (!moreMenu) return;
+  moreMenu.classList.add('show');
+  moreMenu.setAttribute('aria-hidden', 'false');
+  moreMenuBtn?.setAttribute('aria-expanded', 'true');
+}
+function closeMoreMenu() {
+  if (!moreMenu) return;
+  moreMenu.classList.remove('show');
+  moreMenu.setAttribute('aria-hidden', 'true');
+  moreMenuBtn?.setAttribute('aria-expanded', 'false');
+}
+if (moreMenuBtn && moreMenu) {
+  moreMenuBtn.addEventListener('click', (e) => { e.stopPropagation(); moreMenu.classList.contains('show') ? closeMoreMenu() : openMoreMenu(); });
+  moreMenu.addEventListener('click', (e) => {
+    if (e.target.closest('[data-more-close]')) { closeMoreMenu(); return; }
+    const act = e.target.closest('[data-more-action]')?.dataset.moreAction;
+    if (!act) return;
+    closeMoreMenu();
+    // 转发到原有按钮的同一批点击事件，行为完全一致
+    setTimeout(() => {
+      if (act === 'refresh') $('#refreshCloud')?.click();
+      else if (act === 'reset') $('#resetDemo')?.click();
+      else if (act === 'logout') $('#switchTeacher')?.click();
+    }, 120);
+  });
+}
 
 // 共享口令门按钮与回车
 $('#gateEnter')?.addEventListener('click', submitGate);

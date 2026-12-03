@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
   <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate" />
   <meta http-equiv="Pragma" content="no-cache" />
   <meta http-equiv="Expires" content="0" />
@@ -29,7 +29,7 @@
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="default" />
-  <link rel="stylesheet" href="styles.css?v=79" />
+  <link rel="stylesheet" href="styles.css?v=82" />
 </head>
 <body>
   <div class="app-shell" id="appShell" style="display:none">
@@ -62,6 +62,7 @@
           <button class="ghost" id="resetDemo">重置数据</button>
           <button class="ghost" id="switchTeacher" title="保存后退出登录，回到登录页">退出登录</button>
           <button class="primary" id="primaryAction">新建排课</button>
+          <button class="ghost more-btn" id="moreMenuBtn" title="更多操作" aria-label="更多操作" aria-haspopup="true" aria-expanded="false">⋮</button>
         </div>
       </header>
       <section id="content" class="content"></section>
@@ -138,8 +139,35 @@
       <div id="miniModalBody" class="modal-body"></div>
     </div>
   </div>
+
+  <!-- 手机端：顶栏「更多操作」弹出菜单（桌面端隐藏） -->
+  <div class="sheet-hidden" id="moreMenu" aria-hidden="true">
+    <div class="sheet-backdrop" data-more-close></div>
+    <div class="sheet-card more-sheet">
+      <div class="sheet-head"><h2>更多操作</h2><button class="icon-btn" data-more-close>×</button></div>
+      <div class="sheet-body" id="moreMenuBody">
+        <button class="menu-item" data-more-action="refresh"><span class="mi-icon">🔄</span>刷新同步<span class="mi-sub">拉取其他老师最新改动</span></button>
+        <button class="menu-item" data-more-action="reset"><span class="mi-icon">♻️</span>重置数据<span class="mi-sub">清空本人班级/课次/考勤</span></button>
+        <button class="menu-item danger" data-more-action="logout"><span class="mi-icon">🚪</span>退出登录<span class="mi-sub">保存后回到登录页</span></button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 手机端：保存冲突底部抽屉/全屏列表（桌面端复用主 modal） -->
+  <div class="sheet-hidden" id="conflictSheet" aria-hidden="true">
+    <div class="sheet-backdrop" data-conflict-close></div>
+    <div class="sheet-card conflict-sheet">
+      <div class="sheet-head"><h2 id="conflictSheetTitle">排课冲突，未保存</h2><button class="icon-btn" data-conflict-close>×</button></div>
+      <div class="sheet-body">
+        <div class="field conflict-summary" id="conflictSummary"></div>
+        <div class="conflict-search-box"><input type="search" id="conflictSearch" placeholder="搜索冲突班级 / 学生 / 教室 / 日期" /></div>
+        <div class="conflict-list" id="conflictList"></div>
+      </div>
+      <div class="sheet-foot" id="conflictFoot"></div>
+    </div>
+  </div>
   <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/dist/umd/supabase.min.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js"></script>
-  <script src="app.js?v=79"></script>
+  <script src="app.js?v=82"></script>
 </body>
 </html>
