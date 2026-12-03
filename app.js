@@ -139,6 +139,19 @@ function normalize(d) {
   d.courses = purgeDeleted(d.courses);
   d.lessons = purgeDeleted(d.lessons);
   d.students = purgeDeleted(d.students);
+  // 悬空引用兜底：班级名册、课次点名、考勤里若挂了 students 表中不存在的 sid
+  // （历史脏数据/并发合并残留），统一剔除，避免页面显示裸 ID 或「未命名学生」。
+  // 有历史考勤的 sid 即使档案缺失也保留在 attendance 上，不抹掉历史记录。
+  const validStudentIds = new Set(d.students.map(s => s.id));
+  d.courses.forEach(c => {
+    if (Array.isArray(c.students)) c.students = c.students.filter(sid => validStudentIds.has(sid));
+    if (c.roster && typeof c.roster === 'object') {
+      Object.keys(c.roster).forEach(sid => { if (!validStudentIds.has(sid)) delete c.roster[sid]; });
+    }
+  });
+  d.lessons.forEach(l => {
+    if (Array.isArray(l.studentIds)) l.studentIds = l.studentIds.filter(sid => validStudentIds.has(sid));
+  });
   return d;
 }
 
@@ -315,7 +328,7 @@ window.exportAttendanceCsv = function() {
       const st = data.students.find(x => x.id === sid);
       const att = l.attendance?.[sid];
       const reason = att === 'leave' ? (l.leaveReason?.[sid] || '') : '';
-      rows.push([seq, l.date, l.time, l.title, st?.name || sid, att === 'present' ? '上课' : att === 'leave' ? '请假' : '未点名', reason]);
+      rows.push([seq, l.date, l.time, l.title, st?.name || '未命名学生', att === 'present' ? '上课' : att === 'leave' ? '请假' : '未点名', reason]);
     });
   });
   downloadCsv('签到考勤明细.csv', ['序号', '日期', '时间', '课程', '学生', '考勤', '请假理由'], rows);
@@ -338,7 +351,7 @@ window.exportLedgerCsv = function(courseId) {
       else if (att === 'leave') summary[sid].leave++;
       const reason = att === 'leave' ? (l.leaveReason?.[sid] || '') : '';
       seq += 1;
-      rows.push([seq, l.date, l.time, course.name, st?.name || sid, att === 'present' ? '上课' : att === 'leave' ? '请假' : '未点名', reason, `累计上课 ${summary[sid].present}`, `累计请假 ${summary[sid].leave}`]);
+      rows.push([seq, l.date, l.time, course.name, st?.name || '未命名学生', att === 'present' ? '上课' : att === 'leave' ? '请假' : '未点名', reason, `累计上课 ${summary[sid].present}`, `累计请假 ${summary[sid].leave}`]);
     });
   });
   const rangeTag = ledgerRange === 'all' ? '全部' : ledgerRange === 'week' ? '本周' : ledgerRange === 'month' ? '本月' : ledgerRange === 'year' ? '本年' : `${ledgerStart || '起'}至${ledgerEnd || '止'}`;
@@ -353,7 +366,7 @@ window.exportLedgerCsv = function(courseId) {
   course.students.forEach(sid => {
     const st = data.students.find(x => x.id === sid);
     const sm = summary[sid] || { present: 0, leave: 0 };
-    body.push([st?.name || sid, sm.present, sm.leave]);
+    body.push([st?.name || '未命名学生', sm.present, sm.leave]);
   });
   downloadCsv(`${course.name}_考勤台账_${rangeTag}.csv`, body[1], body.slice(2));
 };
@@ -448,7 +461,7 @@ const content = $('#content');
 const modal = $('#modal');
 
 function teacherName(id) { return data.teachers.find(t => t.id === id)?.name || '未分配'; }
-function studentName(id) { return data.students.find(s => s.id === id)?.name || '未知学生'; }
+function studentName(id) { return data.students.find(s => s.id === id)?.name || '未命名学生'; }
 function courseName(id) { return data.courses.find(c => c.id === id)?.name || '未命名课程'; }
 // 本人课次归属：本人授课 / 本人创建 / 本人班级下的课次（签到、通知、我的学生、删除统计共用）
 function isMineLesson(l, teacherId) {
@@ -1187,7 +1200,7 @@ function studentWeekPanel(dates, scopeTeacherId) {
       const st = data.students.find(x => x.id === sid);
       // 班级名取课程（班级）名称；学生本人填写的科目不再作为此列展示
       const subject = courseNameText;
-      rows.push({ sid, name: st?.name || sid, date: l.date, time: l.time, weekday: weekdayLabel(l.date), subject, course: courseNameText, teacher: teacherName(l.teacherId) });
+      rows.push({ sid, name: st?.name || '未命名学生', date: l.date, time: l.time, weekday: weekdayLabel(l.date), subject, course: courseNameText, teacher: teacherName(l.teacherId) });
     });
   });
   // 按学生分组：同一学生本周多节课合并显示；同学同班同时段的重复节合并为「每周X」
@@ -1328,7 +1341,7 @@ function rosterHtml(c) {
   // 在册学生：紧凑姓名胶囊，点击弹窗编辑加入时间/退出时间/理由（不再逐行铺日期框）
   const activeChips = (c.students || []).map(sid => {
     const s = data.students.find(x => x.id === sid);
-    const name = s?.name || sid;
+    const name = s?.name || '未命名学生';
     const rec = roster[sid] || {};
     const join = rec.joinDate || defaultJoin;
     // 有自定义加入日期的小标记，默认继承课程的不额外标注
@@ -1340,7 +1353,7 @@ function rosterHtml(c) {
   // 已退出学生（roster 里有 leaveDate 且不在 students）：单独灰胶囊，可点查看/加回
   const leftChips = Object.keys(roster).filter(sid => !c.students.includes(sid)).map(sid => {
     const s = data.students.find(x => x.id === sid);
-    const name = s?.name || sid;
+    const name = s?.name || '未命名学生';
     return `<button class="roster-chip left" title="已退出，点击查看/加回" onclick="openRosterStudent('${c.id}','${sid}')">
       <span class="roster-chip-name">${name}</span><span class="roster-chip-tag">已退出</span>
     </button>`;
@@ -1352,7 +1365,7 @@ window.openRosterStudent = function(courseId, sid) {
   const course = data.courses.find(c => c.id === courseId);
   if (!course) return;
   const s = data.students.find(x => x.id === sid);
-  const name = s?.name || sid;
+  const name = s?.name || '未命名学生';
   const roster = (course.roster = course.roster || {});
   const rec = roster[sid] = roster[sid] || {};
   const defaultJoin = course.startDate || (data.lessons.find(l => l.courseId === courseId && l.scheduled)?.date) || '';
@@ -1473,7 +1486,7 @@ function myClasses() {
     // 学生名单：橙黄姓名胶囊，点名字弹窗编辑加入/退出时间；有首次上课日期的附标注
     const stuNames = c.students.map(sid => {
       const s = data.students.find(x => x.id === sid);
-      const base = s?.name || sid;
+      const base = s?.name || '未命名学生';
       const first = s?.firstDate ? `<span class="roster-chip-first">首次 ${s.firstDate}</span>` : '';
       return `<button class="roster-chip head" title="点击编辑加入/退出时间" onclick="event.stopPropagation();openRosterStudent('${c.id}','${sid}')"><span class="roster-chip-name">${base}</span>${first}</button>`;
     }).join('') || '<span class="stat-note">未分配</span>';
@@ -1891,7 +1904,7 @@ function attendance() {
       const rows = rosterForLesson(l).map(sid => {
         const s = data.students.find(x => x.id === sid);
         const reason = l.attendance?.[sid] === 'leave' && l.leaveReason?.[sid] ? ` <span class="stat-note">（${l.leaveReason[sid]}）</span>` : '';
-        return `<div class="ledger-row">${s?.name || sid}：${statusBadgeHtml(l.attendance?.[sid])}${reason}</div>`;
+        return `<div class="ledger-row">${s?.name || '未命名学生'}：${statusBadgeHtml(l.attendance?.[sid])}${reason}</div>`;
       }).join('');
       return `<tr><td class="seq">${di + 1}</td><td><strong class="att-course">${l.title}</strong></td><td>${l.date}</td><td>${weekdayLabel(l.date)}</td><td class="schedule-time">${l.time}</td><td>${rows}</td><td><div class="mini-actions"><span class="badge green">完成</span><button class="small-btn" onclick="openAttendance('${l.id}')">编辑</button></div></td></tr>`;
     }).join('') || '<tr><td colspan="7">暂无已点名课程</td></tr>'}</tbody></table></div>`;
@@ -2026,7 +2039,7 @@ function lessonData() {
   const studentOptions = ['<option value="">学生姓名</option>']
     .concat([...studentPool].map(sid => {
       const s = data.students.find(x => x.id === sid);
-      return `<option value="${sid}" ${sid === ledgerStudentId ? 'selected' : ''}>${s?.name || sid}</option>`;
+      return `<option value="${sid}" ${sid === ledgerStudentId ? 'selected' : ''}>${s?.name || '未命名学生'}</option>`;
     }))
     .join('');
   const rangeOpts = [['all', '全部时间'], ['week', '本周'], ['month', '本月'], ['year', '本年'], ['custom', '自定义区间']]
@@ -2093,11 +2106,11 @@ function renderLedgerByCourse(myCourses) {
         const s = data.students.find(x => x.id === sid);
         const sm = summary[sid] || { present: 0, leave: 0 };
         const reason = l.attendance?.[sid] === 'leave' && l.leaveReason?.[sid] ? ` <span class="stat-note">请假：${l.leaveReason[sid]}</span>` : '';
-        return `<div class="ledger-row"><strong>${s?.name || sid}</strong>：${statusBadgeHtml(l.attendance?.[sid])}${reason} <span class="stat-note">累计 上课 ${sm.present}｜请假 ${sm.leave}</span></div>`;
+        return `<div class="ledger-row"><strong>${s?.name || '未命名学生'}</strong>：${statusBadgeHtml(l.attendance?.[sid])}${reason} <span class="stat-note">累计 上课 ${sm.present}｜请假 ${sm.leave}</span></div>`;
       }).join('');
       const studentNames = lessonSids.map(sid => {
         const s = data.students.find(x => x.id === sid);
-        return `<div class="ledger-row">${s?.name || sid}</div>`;
+        return `<div class="ledger-row">${s?.name || '未命名学生'}</div>`;
       }).join('');
       const p = lessonSids.filter(sid => l.attendance?.[sid] === 'present').length;
       const lv = lessonSids.filter(sid => l.attendance?.[sid] === 'leave').length;
@@ -2142,9 +2155,9 @@ function renderLedgerByStudent() {
       const att = l.attendance?.[sid];
       const reason = att === 'leave' ? (l.leaveReason?.[sid] || '') : '';
       const cname = l.kind === 'extra' ? (l.title || '额外课') : courseName(l.courseId);
-      return `<tr><td class="seq">${li + 1}</td><td><strong>${student?.name || sid}</strong></td><td>${cname}</td><td class="schedule-date">${l.date}</td><td class="schedule-time">${l.time}</td><td>${statusBadgeHtml(att)}</td><td>${reason || '—'}</td><td><button class="small-btn" onclick="openAttendance('${l.id}')">编辑</button></td></tr>`;
+      return `<tr><td class="seq">${li + 1}</td><td><strong>${student?.name || '未命名学生'}</strong></td><td>${cname}</td><td class="schedule-date">${l.date}</td><td class="schedule-time">${l.time}</td><td>${statusBadgeHtml(att)}</td><td>${reason || '—'}</td><td><button class="small-btn" onclick="openAttendance('${l.id}')">编辑</button></td></tr>`;
     }).join('') || '<tr><td colspan="8">该学生在所选时间范围内暂无上课记录</td></tr>';
-    return `<div class="section-head" style="margin-top:14px"><h3>${student?.name || sid} 的出勤记录</h3><div class="mini-actions"><span class="badge green">上课 ${p} 次</span><span class="badge orange">请假 ${lv} 次</span><button class="small-btn" onclick="exportStudentLedgerCsv('${sid}')">导出 Excel</button></div></div>
+    return `<div class="section-head" style="margin-top:14px"><h3>${student?.name || '未命名学生'} 的出勤记录</h3><div class="mini-actions"><span class="badge green">上课 ${p} 次</span><span class="badge orange">请假 ${lv} 次</span><button class="small-btn" onclick="exportStudentLedgerCsv('${sid}')">导出 Excel</button></div></div>
       <div class="table-wrap"><table><thead><tr><th style="width:48px">序号</th><th>学生</th><th>班级</th><th>日期</th><th>时间</th><th>考勤</th><th>请假理由</th><th>操作</th></tr></thead><tbody>${detail}</tbody></table></div>`;
   }).join('');
   return `<div class="section-head" style="margin-top:8px"><h3>按学生看出勤</h3><div class="mini-actions"><span class="badge green">合计上课 ${present} 次</span><span class="badge orange">合计请假 ${leave} 次</span></div></div>${rowsHtml}`;
