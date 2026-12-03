@@ -2874,6 +2874,20 @@ window.saveTeacherClass = function(courseId) {
     // 改名时也拦截同名（排除自身），避免改出第二个同名班级导致同格叠块；随排课防重复开关
     const dupName = getDedupGuard() && data.courses.find(c => c.id !== courseId && c.teacherId === teacherId && (c.name || '').trim() === name);
     if (dupName) return toast(`已存在同名班级「${name}」，请直接在该班级上编辑，不要重复新建或改名重名`);
+    // 已排课班级：按新规则重铺前，对首节+全部铺开日期逐条校验老师/班级/学生/教室冲突，命中弹窗拦截
+    const existingTemplate = data.lessons.find(l => l.courseId === courseId && l.kind === 'template' && l.scheduled)
+      || data.lessons.find(l => l.courseId === courseId && l.kind === 'template');
+    if (existingTemplate && existingTemplate.scheduled) {
+      const probe = { ...course, name, teacherId, startDate: date, repeatMode, endDate, weekdays: repeatMode === 'weekly' ? weekdays : [] };
+      const probeTemplate = { ...existingTemplate, date, time, room };
+      const probeDates = [date, ...generateRecurringLessons(probe, probeTemplate).map(x => x.date)];
+      const allConflicts = [];
+      probeDates.forEach(d => {
+        const hits = checkScheduleConflicts(teacherId, d, time, courseId, existingTemplate.id, studentIds, null, room, true);
+        hits.forEach(c => allConflicts.push(c));
+      });
+      if (blockOnConflict(allConflicts)) return;
+    }
     course.name = name; course.teacherId = teacherId; course.students = studentIds; course.room = room;
     course.repeatMode = repeatMode; course.startDate = date; course.endDate = endDate;
     course.weekdays = repeatMode === 'weekly' ? weekdays : [];
@@ -2916,6 +2930,11 @@ window.saveTeacherClass = function(courseId) {
   // 同名班级拦截：同一老师下不允许再建同名班级，避免重复建档导致周视图同格叠多个同名块；随排课防重复开关
   const dupCourse = getDedupGuard() && data.courses.find(c => c.teacherId === teacherId && (c.name || '').trim() === name);
   if (dupCourse) return toast(`已存在同名班级「${name}」，请直接在该班级上编辑/排课，不要重复新建`);
+  // 名单未定（仅录入班级、尚未排课）：先只校验老师冲突与班级同名，不校验学生冲突；
+  // 排课落定时再做完整逐条校验。老师在该日期时段已排其他班级则弹窗拦截。
+  const newConflicts = checkScheduleConflicts(teacherId, date, time, cid, null, null, null, room, false)
+    .filter(c => c.type === 'teacher' || c.type === 'course' || c.type === 'room');
+  if (blockOnConflict(newConflicts)) return;
   data.courses.push({ id: cid, name, teacherId, students: studentIds, room, repeatMode, startDate: date, endDate, weekdays: repeatMode === 'weekly' ? weekdays : [], totalSessions: null, roster: {} });
   studentIds.forEach(sid => data.courses.find(c => c.id === cid).roster[sid] = {});
   // 新建班级只建班级信息，课程默认未排课（scheduled=false）；需在我的班级点「排课」才落定
@@ -2934,24 +2953,59 @@ window.deleteClass = function(courseId) {
   saveData(data); closeModal(); render(); toast('班级已删除，学生档案已保留');
 };
 
-// 排课冲突检测：同一老师时间重叠、同一学生时间重叠，或同一教室时间重叠即冲突
-// （时间相同但教室不同，属于不同教室，允许排课，不算冲突；忽略指定课次；同班课程自身不算冲突）
-function findLessonConflict(teacherId, date, time, courseId, ignoreLessonId, pickedStudents, ignoreGroupKey, room) {
-  const picked = pickedStudents || (data.courses.find(c => c.id === courseId)?.students || []);
-  return data.lessons.find(l => {
-    if (l.id === ignoreLessonId || l.date !== date) return false;
-    if (!l.scheduled) return false; // 未排课草稿不占用时间，不参与冲突判定
-    if (ignoreGroupKey && l.groupKey === ignoreGroupKey) return false; // 编辑整组时忽略本组旧节
-    if (l.courseId === courseId) return false;
-    if (!overlaps(l.time, time)) return false;
-    const teacherConflict = l.teacherId === teacherId;
-    const studentConflict = picked.some(sid => lessonStudentIds(l).includes(sid));
-    // 教室冲突：只有双方都填了教室且是同一间，才算教室撞档；教室不同则允许
-    const roomConflict = room && l.room && room === l.room;
-    return teacherConflict || studentConflict || roomConflict;
+// 逐条冲突校验：只比较「同一天 + 同一时段（时间区间重叠）」的已有排课，分别判断四类，
+// 不按「老师+班级名+日期+时段」整串组合硬编码判重。命中任意一类即冲突。
+// 返回结构化冲突列表，每项 {type:'teacher'|'student'|'course'|'room', lesson, sharedStudents[]}；
+// checkStudents=false 时跳过学生冲突（名单未定/未勾选完阶段先只校验老师/班级/教室）。
+function checkScheduleConflicts(teacherId, date, time, courseId, ignoreLessonId, pickedStudents, ignoreGroupKey, room, checkStudents) {
+  const out = [];
+  const picked = (pickedStudents && pickedStudents.length) ? pickedStudents : [];
+  (data.lessons || []).forEach(l => {
+    if (!l) return;
+    if (l.id === ignoreLessonId) return;
+    if (l.date !== date) return;
+    if (!l.scheduled) return; // 未排课草稿不占用时间，不参与冲突判定
+    if (ignoreGroupKey && l.groupKey === ignoreGroupKey) return; // 编辑整组时忽略本组旧节
+    if (l.courseId && courseId && l.courseId === courseId) return; // 同班自身不算冲突
+    if (!overlaps(l.time, time)) return;
+    // ① 老师冲突：老师ID相同
+    if (l.teacherId && l.teacherId === teacherId) {
+      out.push({ type: 'teacher', lesson: l, sharedStudents: [] });
+      return;
+    }
+    // ③ 班级冲突：班级ID相同，或班级名先统一成现名/规范化后相同（兜住同名重复建档）
+    const lCourse = data.courses.find(c => c.id === l.courseId);
+    const lCourseName = lCourse ? normClassName(lCourse.name) : normClassName(l.title);
+    const newCourse = courseId ? data.courses.find(c => c.id === courseId) : null;
+    const newCourseName = newCourse ? normClassName(newCourse.name) : '';
+    const sameCourse = (courseId && l.courseId && l.courseId === courseId) ||
+      (newCourseName && lCourseName && lCourseName === newCourseName);
+    if (sameCourse) {
+      out.push({ type: 'course', lesson: l, sharedStudents: [] });
+      return;
+    }
+    // ② 学生冲突：学生ID有交集（名单确定后才校验）
+    if (checkStudents && picked.length) {
+      const lSids = lessonStudentIds(l);
+      const shared = picked.filter(sid => lSids.includes(sid));
+      if (shared.length) {
+        out.push({ type: 'student', lesson: l, sharedStudents: shared });
+        return;
+      }
+    }
+    // ④ 教室冲突：双方都填了教室且是同一间才算；教室不同则允许
+    if (room && l.room && l.room === room) {
+      out.push({ type: 'room', lesson: l, sharedStudents: [] });
+    }
   });
+  return out;
 }
-// 统一冲突提示：明确写出冲突日期、时间、老师、教室与已有班级
+// 兼容旧调用：返回第一条命中节（供既有 toast 调用与旧测试）。
+function findLessonConflict(teacherId, date, time, courseId, ignoreLessonId, pickedStudents, ignoreGroupKey, room) {
+  const list = checkScheduleConflicts(teacherId, date, time, courseId, ignoreLessonId, pickedStudents, ignoreGroupKey, room, true);
+  return list.length ? list[0].lesson : undefined;
+}
+// 统一冲突提示文案：明确写出冲突日期、时间、老师、教室与已有班级（旧 toast 用）
 function conflictToastMsg(hit, teacherId) {
   const hitCourse = data.courses.find(c => c.id === hit.courseId);
   const hitName = hitCourse?.name || lessonDisplayName(hit);
@@ -2963,6 +3017,43 @@ function conflictToastMsg(hit, teacherId) {
     return `教室冲突：${hit.date} ${weekdayLabel(hit.date)} ${hit.time}，教室 ${hit.room} 已排「${hitName}」；同一时段同一教室不能重复占用，请换一间教室或调整时间。`;
   }
   return `学生冲突：${hit.date} ${weekdayLabel(hit.date)} ${hit.time}，有学生已选「${hitName}」，请调整时间。`;
+}
+// 保存前拦截弹窗：列出全部逐条冲突，只拦截、不可强制保存；用户点「返回修改」关闭弹窗回到表单。
+window.showScheduleConflictModal = function(conflicts, onCancel) {
+  const rows = conflicts.map(c => {
+    const l = c.lesson;
+    const cCourse = data.courses.find(x => x.id === l.courseId);
+    const cName = cCourse?.name || lessonDisplayName(l);
+    const roomNote = l.room ? `｜教室 ${l.room}` : '';
+    let head = '', body = '';
+    if (c.type === 'teacher') {
+      head = '老师冲突';
+      body = `${l.date} ${weekdayLabel(l.date)} ${l.time}${roomNote}，${teacherName(l.teacherId)} 已排「${cName}」；同一时段同一老师不能再排另一节课。`;
+    } else if (c.type === 'course') {
+      head = '班级冲突';
+      body = `${l.date} ${weekdayLabel(l.date)} ${l.time}${roomNote}，「${cName}」同一班级同一时段已排课，请勿重复排课。`;
+    } else if (c.type === 'student') {
+      const names = c.sharedStudents.map(sid => data.students.find(s => s.id === sid)?.name || sid).join('、');
+      head = '学生冲突';
+      body = `${l.date} ${weekdayLabel(l.date)} ${l.time}${roomNote}，学生（${names}）已选「${cName}」；同一时段学生不能同时上两节课。`;
+    } else {
+      head = '教室冲突';
+      body = `${l.date} ${weekdayLabel(l.date)} ${l.time}，教室 ${l.room} 已排「${cName}」；同一时段同一教室不能重复占用。`;
+    }
+    return `<div class="conflict-row"><span class="badge ${c.type === 'teacher' ? 'blue' : c.type === 'student' ? 'orange' : c.type === 'course' ? 'green' : 'blue'}">${head}</span><div class="conflict-detail">${body}</div></div>`;
+  }).join('');
+  openModal('排课冲突，未保存', `
+    <div class="field" style="color:#c0392b;font-weight:600;margin-bottom:10px">检测到以下冲突，请调整时间、教室或学生名单后再保存：</div>
+    <div class="conflict-list">${rows}</div>
+    <div class="mini-actions" style="margin-top:16px;justify-content:flex-end">
+      <button class="primary" data-close>返回修改</button>
+    </div>`);
+}
+// 便捷入口：有冲突则弹窗拦截并返回 true，无冲突返回 false。
+function blockOnConflict(conflicts) {
+  if (!conflicts || !conflicts.length) return false;
+  showScheduleConflictModal(conflicts);
+  return true;
 }
 
 // 我的班级：点「排课」。若班级已有草稿课次（新建班级时录入的时间），弹窗预览将铺开的全部日期、可勾选跳过；否则弹出追加排课表单
@@ -3011,20 +3102,13 @@ window.saveScheduleLesson = function(courseId) {
     // 首节不可跳过
     if (!picked.includes(draft.date)) return toast('首次上课日期不能取消勾选');
     course.excludeDates = excluded;
-    // 逐节冲突校验（含首节）
-    const hit = allDates.filter(d => picked.includes(d)).map(d =>
-      findLessonConflict(course.teacherId, d, draft.time, courseId, draft.id, course.students, null, draft.room)
-    ).find(Boolean);
-    if (hit) return toast(conflictToastMsg(hit, course.teacherId, null, draft.room));
-    // 防重复拦截（可在上课数据页开关）：按「老师+班级名+日期+时段」业务键查已有常规节，
-    // 同名班级即使被重复建档成不同 courseId 也能拦住，避免同格叠块。
-    if (getDedupGuard()) {
-      const dupDates = allDates.filter(d => picked.includes(d))
-        .filter(d => findLessonByBizKey(course.teacherId, course.name, d, draft.time, draft.id, courseId));
-      if (dupDates.length) {
-        return toast(`防重复：${course.name} 在 ${dupDates.slice(0, 3).join('、')}${dupDates.length > 3 ? ' 等' : ''} 已有同时段课次，未重复排课。如需调整请在原课次上修改。`);
-      }
-    }
+    // 逐节逐条冲突校验（含首节）：老师/班级/学生/教室任一命中即弹窗拦截，不直接保存
+    const allConflicts = [];
+    allDates.filter(d => picked.includes(d)).forEach(d => {
+      const hits = checkScheduleConflicts(course.teacherId, d, draft.time, courseId, draft.id, course.students, null, draft.room, true);
+      hits.forEach(c => allConflicts.push(c));
+    });
+    if (blockOnConflict(allConflicts)) return;
     // 项4 同步分层：排课落定先进「我的课表/签到点名」，默认不上首页；
     // 需在班级卡片点「同步到首页」才发布到首页排课网格。
     draft.scheduled = true;
@@ -3044,13 +3128,9 @@ window.saveScheduleLesson = function(courseId) {
   if (!date || !start || !end) return toast('请填写日期和上课时间');
   if (start >= end) return toast('结束时间需晚于开始时间');
   const time = `${start}-${end}`;
-  const conflict = findLessonConflict(course.teacherId, date, time, courseId, null, null, null, room);
-  if (conflict) return toast(conflictToastMsg(conflict, course.teacherId, null, room));
-  // 防重复：按业务键（老师+班级名+日期+时段）判重，兜住同名班级不同 courseId
-  const already = getDedupGuard()
-    ? findLessonByBizKey(course.teacherId, course.name, date, time, null, courseId)
-    : data.lessons.some(l => `${l.courseId}||${l.date}||${l.time}` === `${courseId}||${date}||${time}` && l.kind !== 'extra' && !l.overridden && l.status !== 'completed');
-  if (already) return toast('该班级此日期此时段已有课次，未重复添加');
+  // 逐条冲突校验：老师/班级/学生/教室任一命中即弹窗拦截
+  const conflicts = checkScheduleConflicts(course.teacherId, date, time, courseId, null, course.students, null, room, true);
+  if (blockOnConflict(conflicts)) return;
   data.lessons.push({ id: 'l' + Date.now(), courseId, teacherId: course.teacherId, title: course.name, date, time, room, status: 'scheduled', repeat: 'once', attendance: {}, published: false, scheduled: true });
   saveData(data); closeModal(); render(); toast('已排课，已进入我的课表与签到点名；点「同步到首页」才上首页');
 };
@@ -3085,9 +3165,9 @@ window.saveRescheduleLesson = function(lessonId) {
   if (!date || !start || !end) return toast('请填写日期和上课时间');
   if (start >= end) return toast('结束时间需晚于开始时间');
   const time = `${start}-${end}`;
-  // 冲突校验：忽略本节自身；同班其他节（同 courseId）不参与冲突
-  const hit = findLessonConflict(l.teacherId, date, time, l.courseId, l.id, lessonStudentIds(l), null, room || l.room);
-  if (hit) return toast(conflictToastMsg(hit, l.teacherId, null, room || l.room));
+  // 逐条冲突校验：忽略本节自身；同班其他节（同 courseId）不参与冲突；任一命中弹窗拦截
+  const conflicts = checkScheduleConflicts(l.teacherId, date, time, l.courseId, l.id, lessonStudentIds(l), null, room || l.room, true);
+  if (blockOnConflict(conflicts)) return;
   l.date = date;
   l.time = time;
   if (room) l.room = room;
@@ -3118,8 +3198,9 @@ window.confirmSkipLesson = function(lessonId) {
 window.restoreSkippedLesson = function(lessonId) {
   const l = data.lessons.find(x => x.id === lessonId);
   if (!l) return toast('课次不存在');
-  const hit = findLessonConflict(l.teacherId, l.date, l.time, l.courseId, l.id, lessonStudentIds(l), null, l.room);
-  if (hit) return toast(conflictToastMsg(hit, l.teacherId, null, l.room) + '（可先本节调课到空闲时间再恢复）');
+  // 逐条冲突校验：忽略本节自身；任一命中弹窗拦截（可先本节调课到空闲时间再恢复）
+  const conflicts = checkScheduleConflicts(l.teacherId, l.date, l.time, l.courseId, l.id, lessonStudentIds(l), null, l.room, true);
+  if (blockOnConflict(conflicts)) return;
   l.skipped = false;
   l.skipReason = ''; l.skipDest = '';
   saveData(data); render(); toast('本节已恢复，回到课表与签到点名');
@@ -3237,8 +3318,9 @@ window.saveExtraLesson = function(editLessonId) {
   const editing = editLessonId ? data.lessons.find(x => x.id === editLessonId) : null;
   const oldGroupKey = editing?.groupKey || '';
   const groupKey = editing ? oldGroupKey : ('g' + Date.now()); // 编辑保留原组键，新增才生成新组键
-  const conflict = findLessonConflict(teacherId, date, time, '', editLessonId || null, studentIds, oldGroupKey, room);
-  if (conflict) return toast(conflictToastMsg(conflict, teacherId, null, room));
+  // 逐条冲突校验：老师/班级/学生/教室任一命中弹窗拦截；学生名单已强制勾选，校验学生
+  const conflicts = checkScheduleConflicts(teacherId, date, time, courseId, editLessonId || null, studentIds, oldGroupKey, room, true);
+  if (blockOnConflict(conflicts)) return;
   const repeat = repeatMode === 'weekly' ? 'weekly' : 'once';
   const base = {
     id: editing ? editing.id : ('l' + Date.now()), courseId, teacherId, title: name,

@@ -763,6 +763,14 @@ tbody tr:hover { background: #eef1f8; }
 .modal-body .mini-actions .primary.danger:hover { background: #a93226; box-shadow: 0 8px 18px rgba(192, 57, 43, .28); }
 /* 单主按钮（保存/确认）贴底通栏 */
 .modal-body > .primary { width: 100%; margin-top: 18px; }
+/* 排课冲突拦截弹窗：逐条列出老师/学生/班级/教室冲突 */
+.conflict-list { display: flex; flex-direction: column; gap: 10px; }
+.conflict-row { display: flex; gap: 10px; align-items: flex-start; padding: 12px 14px; border: 1px solid #f0d6d2; background: #fdf3f2; border-radius: 12px; }
+.conflict-row .badge { flex: 0 0 auto; margin-top: 2px; }
+.conflict-detail { flex: 1; font-size: 14px; line-height: 1.6; color: #444; }
+.conflict-row .badge.orange { background: #fef3e2; color: #b9770e; }
+.conflict-row .badge.green { background: #eafaf1; color: #1e8449; }
+.conflict-row .badge.blue { background: #eaf2fb; color: #2471a3; }
 .att-leave-reason { margin-top: 8px; width: 100%; }
 #attNewStudents .field { margin-bottom: 10px; }
 #attNewStudents .field input, #attNewStudents .field select { width: 100%; }
